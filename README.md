@@ -497,3 +497,7 @@ product description images (31 detail images), shop-name resolution, chat
 open/send, seller replies, background monitor, event-driven message wait,
 localhost callback delivery, and end-to-end cart add (`mtop.trade.addbag`,
 SKU selected, cart page verified).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
