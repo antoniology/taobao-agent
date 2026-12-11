@@ -15,6 +15,45 @@ It is exposed two ways:
 
 ---
 
+## Origin, credits, and scope
+
+This repository began as **[JeremyDong22/taobao_mcp](https://github.com/JeremyDong22/taobao_mcp)
+by Jeremy Dong** — an MCP server that fetched a single Taobao/Tmall product by
+URL/id and returned DOM-scraped title, price, images, parameters, reviews and
+Q&A. That original work is preserved here:
+
+| Original file | Lines | Role |
+|---|---:|---|
+| `taobao_scraper.py` | 1,380 | Playwright DOM product scraper |
+| `unified_fetcher.py` | 326 | Combined product + image fetcher |
+| `image_utils.py` | 279 | CDN image fetch and AVIF→WebP (still used) |
+| `server.py` (original two-tool version) | 389 | MCP wrapper |
+| `USAGE.txt` | 128 | Original usage notes |
+
+The current agent is a substantial rewrite and extension added here:
+
+| Added | Lines | Scope |
+|---|---:|---|
+| `taobao_agent/` | ~6,150 | Signed in-page MTOP client, search/shop/product parsers, agent session, chat monitor, cart, rate gate, CLI |
+| `server.py` | 1,008 | Rewritten 17-tool MCP server |
+| `tests/` | 741 | 55 offline tests |
+| `integrations/pi/` | 325 | Native pi extension |
+| `scripts/` | 230 | Chat-driver fixture/smoke test and live calibration probe |
+
+Added capabilities: keyword search with filters, shop-scoped search, product
+description images, cart add (including direct-buy `mtop.trade.addbag`),
+customer-service chat, DXF/PDF/ZIP file uploads, background chat monitoring,
+headless-by-default operation with a QR-only visible login, storage-state
+session persistence, cross-process request pacing and a CAPTCHA/RGV587 circuit
+breaker, a CLI, and pi integration.
+
+`taobao_scraper.py` and `unified_fetcher.py` are kept for reference and are
+not imported by `taobao_agent`. `image_utils.py` is the one shared utility
+(with logging changes). The git history is preserved, so Jeremy Dong remains
+credited as a contributor for the original work.
+
+---
+
 ## Why login is required
 
 Taobao gates search and item pages behind an authenticated session. Anonymous
@@ -500,4 +539,7 @@ SKU selected, cart page verified).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The new code added in this repository is MIT; see [LICENSE](LICENSE). The
+inherited original files (`taobao_scraper.py`, `unified_fetcher.py`,
+`image_utils.py`, `USAGE.txt`) remain under their original author's copyright;
+the original repository did not include a license file.
