@@ -1,487 +1,499 @@
-# Taobao MCP Server
+# Taobao Agent (MCP + CLI)
 
-**Model Context Protocol (MCP) server for scraping Taobao/Tmall (淘宝/天猫) product information.**
+A callable Taobao/Tmall agent for other agents: **keyword search**, **filters**,
+**search inside one shop**, and **full product descriptions with images**.
 
-This MCP server enables AI assistants to fetch comprehensive product data from Taobao and Tmall, including product details, images, specifications, customer reviews, and Q&A sections. Perfect for product research, comparison, and analysis.
+> Not affiliated with Alibaba Group. Automated access may violate Taobao's
+> terms of service; use at your own risk. No warranty.
 
----
+It is exposed two ways:
 
-## 🌟 Features
-
-- **Automatic Link Detection**: Recognizes Taobao/Tmall links in Chinese share text
-- **Multiple Input Formats**: Supports product IDs, direct URLs, short links, and share text
-- **Comprehensive Data**: Scrapes titles, prices, images, specs, reviews, and Q&A
-- **Persistent Sessions**: Browser session remains logged in across multiple requests
-- **Bilingual Support**: Handles both English and Chinese (中文) input/output
-- **Markdown Output**: Returns structured, AI-friendly Markdown format
+| Interface | Use it for |
+|-----------|------------|
+| **MCP server** (`server.py`) | Claude Code, Claude Desktop, or any MCP client. Fifteen tools + two aliases, JSON envelopes, images as MCP `ImageContent`. |
+| **CLI** (`python -m taobao_agent`) | Shell-callable agents and scripts; `--json` output, optional image download. |
 
 ---
 
-## 📦 What Gets Scraped
+## Why login is required
 
-For each product, this MCP server extracts:
+Taobao gates search and item pages behind an authenticated session. Anonymous
+requests get a login modal and every MTOP API returns:
 
-| Data Type | Details |
-|-----------|---------|
-| **Basic Info** | Title (标题), Price (价格), Store Name (店铺), Product ID |
-| **Images** | Thumbnail images (缩略图) + Detailed product images (详情图) |
-| **Parameters** | Product specifications (参数) and attributes (属性) |
-| **Reviews** | Customer reviews (用户评价) with text, ratings, and photos |
-| **Q&A** | Customer questions and seller answers (问答) |
-
----
-
-## 🚀 Installation
-
-### Prerequisites
-
-- Python 3.10 or higher
-- `uv` package manager (or regular `pip`)
-- Chromium browser (installed automatically by Playwright)
-
-### Step 1: Install Dependencies
-
-```bash
-cd taobao_mcp
-uv pip install -e .
-# OR
-pip install -e .
+```
+RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后重试!
 ```
 
-### Step 2: Install Playwright Browser
+This agent therefore runs a **persistent real-Chrome profile**, exactly like
+being logged into a normal browser. You scan a QR code occasionally (days to
+weeks, like GitHub auth); the profile keeps the session for every later call.
 
-```bash
-playwright install chromium
+The agent never tries to defeat a slider/CAPTCHA. If Taobao shows one it returns
+`NEEDS_HUMAN_VERIFICATION` and asks a human to finish it in the visible browser.
+Login and slider handling are the only human steps.
+
+---
+
+## Architecture
+
+```
+caller (MCP client / shell)
+        │
+        ▼
+server.py ──► taobao_agent.TaobaoAgent (single asyncio lock, paced)
+                    │
+                    ├─ persistent real Chrome profile  (user_data/chrome_profile)
+                    │     compatibility shims, zh-CN, direct route (no proxy)
+                    │
+                    ├─ in-page signed MTOP calls  ◄── primary, structured
+                    │     mtop.taobao.wsearch.appsearch   (keyword + shop scoped)
+                    │     mtop.taobao.wsearch.h5search    (PC fallback)
+                    │     mtop.taobao.detail.getdetail    (product basics)
+                    │
+                    ├─ rendered-DOM extraction    ◄── fallback when APIs drift
+                    │     search cards / shop cards / product page
+                    │
+                    └─ image_utils                 ◄── CDN fetch + AVIF→WebP
 ```
 
-### Step 3: Configure MCP Server
+### Browser compatibility and pacing
 
-Create or edit the MCP configuration file:
+1. **Authenticated persistent profile.** This is the single biggest factor.
+2. **Real Chrome channel**, headless by default, zh-CN locale, Asia/Shanghai timezone.
+3. **`--no-proxy-server`.** An overseas proxy exit is a risk-control trigger.
+4. **Browser compatibility shims** (`taobao_agent/browser_compat.py`):
+   standard values for `navigator.webdriver`, `window.chrome`, plugins,
+   languages, WebGL strings and permissions.
+5. **In-page transport.** Signed requests are issued with `fetch`/JSONP from a
+   taobao.com document, carrying the browser fingerprint and cookies. Host HTTP
+   clients get RGV587 much faster.
+6. **Pacing.** One browser, one lock, ≥2.5 s between navigations/API calls,
+   random jitter, no concurrent page loads. Request storms are a known trigger.
+7. **Token rotation.** `_m_h5_tk` is read from the live jar; `TOKEN_*` responses
+   rotate and retry once. `sign = md5(token & t & appKey & data)`.
+8. **Layered fallback.** MTOP → alternate endpoint → rendered DOM → typed error.
 
-#### For Claude Code CLI
+---
 
-Create `.mcp.json` in your project root:
+## Setup
+
+```bash
+cd /Users/hacker/taobao_mcp
+.venv/bin/playwright install chromium   # only needed if bundled Chromium is absent
+.venv/bin/python -m taobao_agent status
+```
+
+Real Google Chrome is preferred (`channel="chrome"`); bundled Chromium is the
+fallback. The profile lives at `user_data/chrome_profile/` and is gitignored — it
+contains live cookies.
+
+### First login
+
+```bash
+.venv/bin/python -m taobao_agent login --wait 180
+```
+
+A Chrome window opens on the Taobao QR page **only for the login step**. Scan
+it, then the command returns `{"ok": true, "status": "logged_in"}` and the
+agent returns to headless mode. All search/cart/chat/monitor calls run with no
+browser window. Use `--headful` on a CLI subcommand for debugging.
+
+### MCP configuration
 
 ```json
 {
   "mcpServers": {
-    "taobao-scraper": {
-      "command": "python3",
-      "args": [
-        "/absolute/path/to/taobao_mcp/server.py"
-      ],
-      "env": {}
+    "taobao-agent": {
+      "command": "/Users/hacker/taobao_mcp/.venv/bin/python",
+      "args": ["/Users/hacker/taobao_mcp/server.py"],
+      "env": {
+        "TAOBAO_PROFILE_DIR": "/Users/hacker/taobao_mcp/user_data/chrome_profile"
+      }
     }
   }
 }
 ```
 
-**Replace `/absolute/path/to/` with the actual path to this directory!**
+Claude Code registers it with:
 
-#### For Claude Desktop
+```bash
+claude mcp add -s user taobao-agent -- \
+  /Users/hacker/taobao_mcp/.venv/bin/python /Users/hacker/taobao_mcp/server.py
+claude mcp get taobao-agent   # Status: ✔ Connected
+```
 
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+**Restart Claude Code (or reconnect via `/mcp`)** after changing the server
+code or name. A running session keeps the old MCP process until restarted.
+
+### pi integration
+
+pi does not use MCP; it loads a TypeScript extension:
+
+Copy `integrations/pi/taobao.ts` to `~/.pi/agent/extensions/taobao.ts`
+(or symlink it). Override the repo/venv paths with `TAOBAO_AGENT_DIR` and
+`TAOBAO_AGENT_PY`.
+
+It exposes the CLI as native tools: `taobao_search`, `taobao_find_shop`,
+`taobao_search_shop`, `taobao_get_product`, `taobao_add_to_cart`,
+`taobao_chat`, `taobao_send_file`, `taobao_status`, `taobao_login`,
+`taobao_verify`, `taobao_resume`.
+
+Restart pi or run `/reload`; the extension is auto-discovered. Chat monitoring
+is available through the Claude Code MCP server (the CLI is process-local).
+
+---
+
+## MCP tools
+
+All results are JSON envelopes:
+
+```json
+{"ok": true, "tool": "taobao_search", "data": { ... }}
+{"ok": false, "tool": "taobao_search",
+ "error": {"code": "NEEDS_LOGIN", "message": "...", "action": "Call taobao_login ..."}}
+```
+
+| Tool | What it does |
+|------|--------------|
+| `taobao_login` | Launch the profile and wait for QR login (`wait_seconds`, `force`). |
+| `taobao_status` | Browser liveness, login state, username, cookie presence, profile path, **rate-limit/circuit-breaker state**. |
+| `taobao_resume` | Clear the local circuit breaker and return to headless after a human solves verification. |
+| `taobao_verify` | Open a **visible** browser at a URL for a human to solve a slider/CAPTCHA. |
+| `taobao_search` | Keyword search + `sort`, `price_min/max`, `tmall_only`, `free_shipping`, `location`, `page`, `limit`. |
+| `taobao_find_shop` | Resolve a shop name to shop URLs / ids. |
+| `taobao_search_shop` | Search inside one shop: URL, numeric shop id, seller nick, or name. Empty query lists the catalog. |
+| `taobao_get_product` | Title, price, shop, params, SKU specs, reviews, description text, **description images**, optional description screenshot. |
+| `taobao_add_to_cart` | Add one product/SKU to the cart (`mtop.trade.addbag`); never checks out. Supports `dry_run` and cart verification. |
+| `taobao_contact_service` | Open a shop's 客服 chat, optionally send **one** message, optionally start a background monitor. |
+| `taobao_chat_send_file` | Upload local files (DXF/DWG/STEP/PDF/ZIP/Gerber/images) into a shop chat; sent immediately. |
+| `taobao_chat_monitor_start` | Open the chat if needed and start background polling; returns immediately. |
+| `taobao_chat_messages` | Fetch queued seller messages; `wait_seconds` waits on an event and returns early. |
+| `taobao_chat_monitor_status` / `_stop` | Monitor liveness/last poll; stop and return the final queue. |
+| `taobao_initialize_login`, `taobao_fetch_product` | Backwards-compatible aliases. |
+
+### Item shape returned by search
 
 ```json
 {
-  "mcpServers": {
-    "taobao-scraper": {
-      "command": "python3",
-      "args": [
-        "/absolute/path/to/taobao_mcp/server.py"
-      ]
-    }
-  }
+  "position": 1,
+  "item_id": "881280651752",
+  "title": "商品标题",
+  "price": "199.00",
+  "price_value": 199.0,
+  "original_price": "299",
+  "sales": "1.2万",
+  "sales_value": 12000,
+  "shop": "店铺名",
+  "shop_id": "555",
+  "seller_id": "777",
+  "location": "浙江 杭州",
+  "image": "https://img.alicdn.com/...",
+  "url": "https://item.taobao.com/item.htm?id=881280651752",
+  "is_tmall": false,
+  "tags": ["包邮"]
 }
 ```
 
-### Step 4: Restart Your AI Assistant
+### Seeing descriptions, not just reading them
 
-- **Claude Code CLI**: Start a new conversation or reload
-- **Claude Desktop**: Restart the application
+`taobao_get_product` returns **image bytes** as MCP images. `image_types` defaults
+to `["gallery","detail"]`; `detail` is the product-description image set. Use
+`image_offset` / `image_limit` to page (max 20 per call). `include_screenshot=true`
+also captures the rendered description block. Set `include_images=false` for
+text-only responses.
+
+Typical agent flow:
+
+```
+1. taobao_search("机械键盘", sort="sales", price_max=400)
+2. taobao_get_product(item_id, image_types=["detail"], image_limit=8)
+3. if data.images.has_more: taobao_get_product(..., image_offset=8)
+```
+
+Shop flow:
+
+```
+1. taobao_find_shop("三只松鼠")
+2. taobao_search_shop(shop="https://sanzhisongshu.tmall.com", query="坚果")
+```
+
+### Adding to cart (write action)
+
+`taobao_add_to_cart` selects a SKU, clicks the real “加入购物车” button, and
+records the `mtop.trade.addbag` call. It **never checks out or pays**.
+
+```text
+taobao_add_to_cart(
+  product="893186492096",
+  sku="白色无光",        # SKU value id or text; omit for first available
+  quantity=1,             # 1-10
+  verify=True,            # open the cart page and confirm
+  dry_run=False           # true = select SKU only, do not add
+)
+```
+
+Live result shape:
+
+```json
+{
+  "added": true,
+  "sku_id": "5970702352784",
+  "ret": "SUCCESS::调用成功",
+  "message": "成功加入购物车",
+  "quantity": {"requested": 1, "applied": true, "submitted": 1},
+  "sku": {"selected": [{"group": "颜色分类", "text": "白色无光..."}]},
+  "cart_verification": {"found": true, "cart_count": 294}
+}
+```
+
+- SKU validation is strict: clicking add without a selected SKU returns
+  “加购 sku 校验失败”. The tool selects the first enabled value in each SKU
+  group by default, or matches `sku` by value id / text.
+- `dry_run=true` is the safe way to check SKU availability without changing
+  the cart.
+- The cart line is reversible (remove it in `cart.taobao.com`); this tool never
+  touches checkout, addresses, or payment.
+
+### Sending files (DXF, PDF, ZIP, Gerber)
+
+`taobao_chat_send_file` uploads local files into the shop chat. The chat-core
+exposes a generic `input[name=file]`; setting it uploads to Taobao OSS
+(`wwimfile.oss-cn-shanghai.aliyuncs.com`) and sends the file immediately. The
+seller can download it.
+
+```text
+taobao_chat_send_file(
+  target="893186492096",             # product/shop target (not a bare nick)
+  files=["/Users/hacker/part.dxf"],
+  message="你好，这是板材外形 DXF，请确认能否加工。",
+  monitor=True                       # optional background reply monitor
+)
+```
+
+- Live-verified: a DXF appears as `[文件] sample.dxf` + “文件发送成功”.
+- Executables/scripts (`.exe`, `.app`, `.sh`, `.command`, `.msi`, …) are
+  blocked unless `TAOBAO_CHAT_ALLOW_ANY_FILE=1`.
+- Max size 50 MB (`TAOBAO_CHAT_MAX_FILE_MB`). **Max 2 files per call**; send
+  the rest in another call so the request gate can space them out.
+- **Outward-facing:** the seller can download the file. No checkout/payment.
+- For PCB fabrication, Gerber ZIP is usually the right format; DXF is best for
+  board outline / mechanical constraints.
+
+### Chatting with customer service (客服)
+
+`taobao_contact_service` opens the shop's 客服 chat and can send one
+human-written message. The browser path is live-validated: clicking
+“客服/联系卖家” on a product page opens
+`market.m.taobao.com/app/im/chat-core/index.html`, whose `.message-item`
+bubbles are readable and whose `contenteditable` box is writable.
+
+Transport layers:
+
+1. **In-page chat UI** — product/shop page “客服/联系卖家” → chat-core iframe.
+   This is the primary path and works with the same logged-in profile.
+2. **Taobao Desktop client MCP** — if the desktop app exposes
+   `http://127.0.0.1:3654/mcp`, `open_chat` / `send_chat_message` are used.
+   Note: as of 2026-12-08 the Taobao Desktop app's MCP is **remote-disabled**
+   (`mcpDisabledText: 功能暂时关闭`, `mcpSettingsVisible: false`). The bridge
+   auto-detects it if Taobao enables it later.
+3. **Launcher / human fallback** — if only an `aliim:` launcher exists, the
+   result sets `needs_desktop_client: true` and returns the launcher URL.
+
+```text
+taobao_contact_service(
+  target="881280651752",              # product, shop, or seller nick
+  message="请问这款有现货吗？",        # omit to only open the chat
+  auto_send=true,                     # false = prefill only
+  chat_mode="auto",                   # auto | web | launcher | desktop
+  monitor=true                        # start background monitor, return at once
+)
+```
+
+#### Background monitor (no blocking waits)
+
+Sending does **not** sleep waiting for a reply. Start a monitor and poll only
+when you want:
+
+```text
+taobao_chat_monitor_start(
+  target="881280651752",
+  interval_seconds=8,                  # DOM poll cadence
+  callback_url="http://127.0.0.1:8765/hook"   # optional local push
+)
+
+taobao_chat_messages(
+  since_id=0,
+  wait_seconds=30,                     # event-driven: returns as soon as a
+  include_self=false                   # seller message arrives, or at timeout
+)
+```
+
+- The monitor polls the open chat tab in the background, baselines existing
+  history (no replay), and queues new messages.
+- `taobao_chat_messages(wait_seconds=...)` waits on an `asyncio.Event`, not a
+  sleep loop. A message arriving at 1 s returns in ~1 s, even with a 120 s
+  budget.
+- Each seller message also emits an MCP `notifications/message` log (when a
+  session is attached) and POSTs JSON to `callback_url` if supplied.
+- `taobao_chat_monitor_status` shows liveness/last poll; `_stop` returns the
+  final queue.
+- Only localhost callbacks are allowed unless
+  `TAOBAO_CHAT_ALLOW_REMOTE_CALLBACK=1`.
+
+Safety: nothing is sent unless `message` is supplied. The agent never
+auto-replies to a seller and is not designed for bulk/spam messaging. Keep
+volume low; chat is more heavily monitored than search.
 
 ---
 
-## 🎯 Usage Workflow
-
-### Step 1: Initialize Login (REQUIRED FIRST)
-
-Before scraping any products, you **MUST** initialize the browser session:
-
-```
-User: "Initialize Taobao login"
-AI: [Calls taobao_initialize_login]
-```
-
-The AI will:
-1. Launch a Chrome browser window
-2. Navigate to Taobao homepage
-3. Check if login is required
-4. If login needed: Wait for you to scan the QR code (扫码登录)
-5. Save the session for future use
-
-**This only needs to be done ONCE per session!**
-
-### Step 2: Fetch Product Information
-
-After initialization, you can fetch products using any of these formats:
-
-```
-User: "【淘宝】假一赔四 https://e.tb.cn/h.StvCjJlWxkNatsx?tk=xxx MF937 「UBV美式休闲空气层棉...」"
-AI: [Calls taobao_fetch_product_info with the full text]
-```
-
-```
-User: "Analyze this product: https://detail.tmall.com/item.htm?id=881280651752"
-AI: [Calls taobao_fetch_product_info with the URL]
-```
-
-```
-User: "Research product 881280651752"
-AI: [Calls taobao_fetch_product_info with the ID]
-```
-
-The AI will automatically:
-- Extract the product ID/URL from your message
-- Navigate to the product page
-- Scrape all available information
-- Return structured Markdown
-
----
-
-## 🔧 Available Tools
-
-### 1. `taobao_initialize_login`
-
-**Purpose**: Initialize browser session and handle Taobao authentication
-
-**Parameters**: None
-
-**When to call**:
-- User mentions Taobao (淘宝), Tmall (天猫), or provides a product link
-- MUST be called BEFORE `taobao_fetch_product_info`
-- Only needs to be called ONCE per session
-
-**Returns**:
-- Status: `success`, `login_required`, `already_initialized`, or `error`
-- Message with next steps
-
-**Example**:
-```
-User: "帮我做一个research" + Taobao link
-AI: → Calls taobao_initialize_login first
-```
-
-### 2. `taobao_fetch_product_info`
-
-**Purpose**: Scrape comprehensive product information and return as Markdown
-
-**Parameters**:
-- `product_url_or_id` (string): Product ID, URL, short link, or share text
-
-**Supported formats**:
-- Product ID: `"881280651752"`
-- Direct URL: `"https://detail.tmall.com/item.htm?id=881280651752"`
-- Short link: `"https://e.tb.cn/h.StvCjJlWxkNatsx?tk=xxx"`
-- Share text: `"【淘宝】假一赔四 https://e.tb.cn/h.xxx MF937 「商品名称」"`
-
-**Returns**:
-- Markdown-formatted product information
-- Includes metadata (scrape time, image counts, review counts)
-- Image URLs as Markdown image links
-- Parameter tables
-- Structured reviews and Q&A
-
-**Example**:
-```
-User: "【淘宝】product https://e.tb.cn/h.xxx"
-AI: → Calls taobao_fetch_product_info(product_url_or_id='【淘宝】product https://e.tb.cn/h.xxx')
-```
-
----
-
-## 🤖 How AI Assistants Will Use This
-
-### Automatic Detection
-
-When you mention Taobao-related keywords or provide links, the AI will automatically:
-
-**Trigger Keywords** (English):
-- Taobao, Tmall, product, scrape, research, analyze, compare, reviews
-
-**Trigger Keywords** (Chinese):
-- 淘宝, 天猫, 商品, 分析, 对比, 评价, 价格
-
-**Trigger Patterns**:
-- URLs starting with `https://e.tb.cn/`
-- URLs containing `detail.tmall.com` or `item.taobao.com`
-- Share text like `【淘宝】...`
-
-### Example Conversations
-
-**Scenario 1: Research Request**
-```
-User: "帮我做一个research" + [Taobao link]
-
-AI思考:
-1. User wants to research a Taobao product
-2. Need to initialize first (if not already done)
-3. Then fetch the product info
-
-AI执行:
-→ taobao_initialize_login()
-→ taobao_fetch_product_info(product_url_or_id='[link]')
-→ Analyzes the returned Markdown and presents insights
-```
-
-**Scenario 2: Product Comparison**
-```
-User: "Compare these two products: [link1] and [link2]"
-
-AI执行:
-→ taobao_initialize_login() (if needed)
-→ taobao_fetch_product_info([link1])
-→ taobao_fetch_product_info([link2])
-→ Compares prices, specs, reviews, etc.
-```
-
-**Scenario 3: User Doesn't Know About MCP**
-```
-User: "Can you help me browse Taobao?"
-
-AI:
-"I can help you research Taobao products! I have access to a Taobao scraping tool.
-
-First, I need to initialize the browser session. This will open a browser window where you may need to scan a QR code if login is required.
-
-Let me start the initialization..."
-
-→ taobao_initialize_login()
-```
-
----
-
-## ⚠️ Important Notes
-
-### Prerequisites
-
-1. **ALWAYS call `taobao_initialize_login` first**
-   - This is mandatory before any product scraping
-   - The AI should do this automatically when detecting Taobao content
-
-2. **Browser must remain open**
-   - The browser window will stay open to maintain the session
-   - Don't close it manually during scraping
-
-3. **QR Code Login**
-   - If Taobao requires login, scan the QR code in the browser window
-   - Use the Taobao mobile app to scan
-   - Session will be saved for future use
-
-### Data Freshness
-
-- Scrapes live data from Taobao/Tmall
-- Reviews and prices are current as of scrape time
-- Scraped data is returned immediately (not cached)
-
-### Limitations
-
-- Only works with public product pages
-- Some products may require login to view full details
-- Rate limiting may apply for too many requests in short time
-- Page structure changes may require updates to selectors
-
----
-
-## 🐛 Troubleshooting
-
-### Error: "Browser not initialized"
-
-**Cause**: Trying to fetch product before initializing
-
-**Solution**:
-```
-AI should call: taobao_initialize_login()
-```
-
-### Error: "Could not extract product ID"
-
-**Cause**: Invalid product link or ID format
-
-**Solution**: Verify the input format matches one of:
-- Product ID (12-13 digits): `881280651752`
-- Direct URL: `https://detail.tmall.com/item.htm?id=881280651752`
-- Short link: `https://e.tb.cn/h.xxx`
-- Share text containing the above
-
-### Error: "Login required"
-
-**Cause**: Session expired or not logged in
-
-**Solution**:
-1. Call `taobao_initialize_login` again
-2. Scan QR code in browser if prompted
-3. Retry fetching the product
-
-### Browser Doesn't Open
-
-**Cause**: Playwright browser not installed or permission issues
-
-**Solution**:
-```bash
-playwright install chromium
-# Verify installation
-python3 -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); browser = p.chromium.launch(); print('✓ OK'); browser.close(); p.stop()"
-```
-
-### Short Link Resolution Fails
-
-**Cause**: Network issues or invalid short link
-
-**Solution**: Try using the direct product URL or ID instead
-
-### MCP Server Connection Failed (Claude Code)
-
-**Symptoms**:
-- MCP server shows as "failed" in `/mcp` management panel
-- Error in logs: `"No such file or directory (os error 2)"`
-- Logs location: `/Users/yourusername/Library/Caches/claude-cli-nodejs/-Users-yourusername-Desktop-test/mcp-logs-taobao-scraper/`
-
-**Common Causes**:
-1. **Incorrect path in `.mcp.json`**: The configuration file may have wrong directory paths
-2. **Using wrong Python interpreter**: Not using the virtual environment's Python
-3. **Double-nested directories**: Path like `/path/to/taobao_mcp/taobao_mcp` (incorrect)
-
-**Solution**:
-
-1. **Check your `.mcp.json` configuration** (located in your project root):
-   ```json
-   {
-     "mcpServers": {
-       "taobao-scraper": {
-         "command": "/absolute/path/to/taobao_mcp/.venv/bin/python",
-         "args": [
-           "/absolute/path/to/taobao_mcp/server.py"
-         ],
-         "env": {}
-       }
-     }
-   }
-   ```
-
-2. **Verify paths are correct**:
-   ```bash
-   # Check Python exists
-   ls -la /path/to/taobao_mcp/.venv/bin/python
-
-   # Check server.py exists
-   ls -la /path/to/taobao_mcp/server.py
-
-   # Test server can start
-   /path/to/taobao_mcp/.venv/bin/python /path/to/taobao_mcp/server.py <<< '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}'
-   ```
-
-3. **Common mistakes to avoid**:
-   - ❌ Using `python3` instead of full path to venv Python
-   - ❌ Path like `/path/to/taobao_mcp/taobao_mcp/server.py` (double directory)
-   - ❌ Relative paths like `./server.py` (use absolute paths)
-   - ✅ Correct: Full absolute paths to both Python and server.py
-
-4. **After fixing, restart Claude Code** to reload the MCP server
-
-**Debug Tips**:
-- Run `claude --debug` to see detailed logs
-- Check log files in `~/Library/Caches/claude-cli-nodejs/`
-- Look for the most recent log file in the `mcp-logs-taobao-scraper/` directory
-
----
-
-## 📂 File Structure
-
-```
-taobao_mcp/
-├── README.md              # This file (comprehensive documentation)
-├── server.py              # Main MCP server with tool registration
-├── taobao_scraper.py      # Core scraping logic and browser automation
-├── pyproject.toml         # Python dependencies
-├── USAGE.txt              # Quick reference guide
-└── .venv/                 # Virtual environment (created during install)
-```
-
----
-
-## 🔄 Update & Maintenance
-
-### Updating the MCP Server
+## CLI
 
 ```bash
-cd taobao_mcp
-git pull  # If using git
-uv pip install -e . --force-reinstall
+# search
+.venv/bin/python -m taobao_agent search "机械键盘" \
+  --sort sales --price-max 400 --limit 20 --json
+
+# inside a shop
+.venv/bin/python -m taobao_agent shop-search \
+  "https://shop123.taobao.com" "键帽" --sort price_asc --json
+
+# resolve a shop name
+.venv/bin/python -m taobao_agent find-shop "三只松鼠" --json
+
+# product + description images, saved locally
+.venv/bin/python -m taobao_agent product 881280651752 \
+  --image-types gallery,detail --image-limit 8 --download-to ./out --json
+
+# add to cart (--dry-run selects SKU only; --verify checks the cart page)
+.venv/bin/python -m taobao_agent cart-add 893186492096 \
+  --sku "白色无光" --verify --json
+
+# send a DXF to a shop/supplier chat
+.venv/bin/python -m taobao_agent send-file 893186492096 \
+  /Users/hacker/part.dxf -m "请确认能否加工" --json
+
+# chat with a shop's 客服 (opens chat; --message sends one message)
+.venv/bin/python -m taobao_agent chat 881280651752 \
+  --message "请问这款有现货吗？" --json
+
+# background monitor: prints seller replies as they arrive
+.venv/bin/python -m taobao_agent monitor 881280651752 \
+  --interval 8 --wait 30 --json
+
+# session
+.venv/bin/python -m taobao_agent login
+.venv/bin/python -m taobao_agent status --json
 ```
 
-### Clearing Browser Cache
+`--json` works before or after the subcommand.
 
-If experiencing issues, clear the browser profile:
+---
+
+## Error codes
+
+| Code | Meaning / action |
+|------|------------------|
+| `NEEDS_LOGIN` | Call `taobao_login`, scan the QR, retry. |
+| `NEEDS_HUMAN_VERIFICATION` | Slider/captcha is visible. Complete it in the browser, retry. |
+| `BROWSER_CLOSED` | Browser was closed; call `taobao_login`. |
+| `NEEDS_DESKTOP_CLIENT` | Shop chat requires Ali Wangwang/Qianniu; install the desktop client or use the launcher URL. |
+| `NO_MONITOR` | Call `taobao_chat_monitor_start` (or `taobao_contact_service` with `monitor=true`) first. |
+| `BAD_INPUT` | Unparseable item id / shop / empty query. |
+| `NOT_FOUND` | Product/shop missing or has no title. |
+| `MTOP_ERROR` | API shape/transport issue; retry once, then re-login. |
+| `RATE_LIMITED` | Read `retry_after_seconds`. If a human solved a verification, call `taobao_resume`. |
+
+---
+
+## Rate limits / anti-lockout
+
+Every outbound action goes through `taobao_agent/gate.py`, a hard,
+cross-process request gate. It is designed to stop a burst before Taobao
+triggers a 10–15 minute risk-control lockout.
+
+| Guard | Default |
+|---|---|
+| Concurrent actions | **1** (in-process asyncio lock + cross-process `flock`) |
+| Navigation interval | random **5–8 s** |
+| MTOP interval | random **2.5–4 s** |
+| UI click interval | random **2–4 s** |
+| Chat open interval | random **20–30 s** |
+| Chat message interval | random **5–8 s** |
+| File upload interval | random **6–9 s** |
+| Cart add interval | random **4–7 s** |
+| Per-minute cap | **12** actions |
+| Burst cap | **4** actions / 10 s |
+| Chat opens | **3 / 10 min**, then **120 s** cooldown |
+| Chat sends + files | **8 / 10 min**, then **60 s** cooldown |
+| Files per `send_chat_file` call | **2** (hard error above that) |
+| CAPTCHA / RGV587 | **15-minute circuit breaker** for all non-login actions |
+
+- State is shared across MCP server and CLI in `user_data/rate_gate.json`.
+- A call that would wait more than **30 s** returns `RATE_LIMITED` with
+  `retry_after_seconds` instead of hanging.
+- `taobao_status` shows `rate_limit` (blocked, retry_after, recent counts).
+- After a human solves a slider/login, call `taobao_resume` (CLI:
+  `python -m taobao_agent resume`) to clear the local breaker and return to
+  headless.
+- `taobao_verify --url <product/shop>` is the only command that intentionally
+  opens a window; use it to solve a CAPTCHA, then `resume`.
+- This does **not** bypass Taobao's server-side risk control; it prevents the
+  agent from making it worse.
+
+## Configuration
+
+| Env var | Default | Meaning |
+|---------|---------|---------|
+| `TAOBAO_PROFILE_DIR` | `user_data/chrome_profile` | Persistent Chrome profile. |
+| `TAOBAO_HEADLESS` | `true` | Headless for all tools. `taobao_login` temporarily launches headful for QR, then returns to headless. Set `0` for debugging. |
+| `TAOBAO_CHANNEL` | `chrome` | `chrome`, `chromium`, or `bundled`. |
+| `TAOBAO_GATE_MAX_PER_MIN` | `12` | Global actions per minute. |
+| `TAOBAO_GATE_MAX_BURST` | `4` | Actions per burst window. |
+| `TAOBAO_GATE_MAX_WAIT` | `30` | Longest a tool call will sleep; longer waits return `RATE_LIMITED`. |
+| `TAOBAO_GATE_RISK_BLOCK` | `900` | Circuit-breaker seconds after CAPTCHA/RGV587. |
+| `TAOBAO_GATE_CHAT_OPENS` | `3` | Chat opens per 10 min before a 120 s cooldown. |
+| `TAOBAO_GATE_CHAT_SENDS` | `8` | Chat sends/files per 10 min before a 60 s cooldown. |
+| `TAOBAO_MIN_INTERVAL` | `2.5` | Legacy; the gate's per-kind intervals take precedence. |
+
+---
+
+## Operational notes
+
+- **One process per profile.** Chrome allows a single instance per
+  `user_data_dir`. Do not run the MCP server and CLI against the same profile
+  simultaneously; give the CLI its own directory with `TAOBAO_PROFILE_DIR` if
+  you need both.
+- **Session expiry** is normal. The agent returns `NEEDS_LOGIN`; a QR scan
+  restores it. No credentials are ever typed by the agent.
+- **Prices** from the MTOP path are authoritative. DOM-fallback prices can be
+  font-obfuscated on some shop catalog pages; prefer the API path.
+- **Volume**: keep searches human-paced. The agent serialises calls and caches
+  search results for 3 minutes and product details for 15 minutes.
+- **ToS**: automated access may violate Taobao's terms. Use at your own risk and
+  keep volume low.
+
+---
+
+## Tests
 
 ```bash
-rm -rf ../user_data/chrome_profile
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Then re-initialize and login again.
+The suite covers the signing contract, item normalisation, DOM-card parsing,
+image-URL cleaning, filters, product-detail parsing, chat target/schema
+mapping, and the MCP tool/error envelope. Live tests require a logged-in
+profile.
 
-### Version Information
+The browser chat driver has an offline smoke test against a local mock chat
+page (textarea + contenteditable, send + reply):
 
-- **Current Version**: 1.2
-- **Last Updated**: 2025-11-17
-- **MCP Protocol Version**: 1.0
-- **Python SDK Version**: Compatible with mcp>=0.9.0
+```bash
+.venv/bin/python scripts/test_chat_driver.py
+```
 
----
-
-## 💡 Tips for Best Results
-
-1. **Use Chinese share text directly** - No need to extract the link manually
-2. **Initialize once per session** - Don't re-initialize unless login expires
-3. **Wait for initialization to complete** - Scan QR code if prompted
-4. **Keep browser window open** - Don't close it during scraping
-5. **Use direct URLs when possible** - Faster than resolving short links
-
----
-
-## 🌐 Language Support
-
-This MCP server fully supports:
-- **English**: All tool descriptions and error messages
-- **Chinese (中文)**: Recognizes Chinese product names, descriptions, and share text
-- **Mixed Input**: Handles bilingual text seamlessly
-
----
-
-## 📝 License & Credits
-
-Created for research and product analysis purposes.
-
-**Dependencies**:
-- MCP Python SDK - Model Context Protocol implementation
-- Playwright - Browser automation
-- Pydantic - Input validation
-- aiohttp - HTTP client
-
----
-
-## 🆘 Support
-
-If you encounter issues:
-
-1. Check this README thoroughly
-2. Verify installation steps were followed correctly
-3. Check browser profile permissions
-4. Try clearing browser cache and re-initializing
-5. Ensure Taobao website is accessible from your network
-
----
-
-**Happy Scraping! 🎉**
-
-*This MCP server helps AI assistants research Taobao products efficiently.*
+Live-validated on 2026-12-08: authenticated MTOP search, shop-scoped search,
+product description images (31 detail images), shop-name resolution, chat
+open/send, seller replies, background monitor, event-driven message wait,
+localhost callback delivery, and end-to-end cart add (`mtop.trade.addbag`,
+SKU selected, cart page verified).

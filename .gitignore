@@ -1,0 +1,18 @@
+# Persistent browser profile: contains live Taobao cookies. Never commit.
+user_data/
+*.sqlite
+*.sqlite-journal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Local outputs
+out/
+*.log

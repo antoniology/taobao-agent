@@ -4,12 +4,16 @@ version = "1.0.0"
 description = "Model Context Protocol server for Taobao/Tmall product scraping"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=0.9.0",
+    "mcp>=0.9.0,<2.0.0",
     "playwright>=1.40.0",
     "aiohttp>=3.9.0",
     "pydantic>=2.0.0",
     "Pillow>=10.0.0",
 ]
+
+[project.scripts]
+taobao-agent = "taobao_agent.cli:main"
+taobao-mcp = "server:run"
 
 [build-system]
 requires = ["hatchling"]

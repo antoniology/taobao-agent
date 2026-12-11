@@ -30,9 +30,15 @@ This module provides:
 import asyncio
 import aiohttp
 import base64
+import sys
 from io import BytesIO
 from typing import Optional, List, Tuple
 from PIL import Image
+
+
+def _log(message: str) -> None:
+    """Debug output must go to stderr: stdout is the MCP JSON-RPC stream."""
+    print(message, file=sys.stderr, flush=True)
 
 
 # ==================== CONFIGURATION ====================
@@ -84,30 +90,30 @@ async def fetch_image_as_base64(url: str, timeout: int = DEFAULT_TIMEOUT) -> Opt
 
                     # Convert AVIF to WebP (MCP API doesn't support AVIF)
                     if mime_type == 'image/avif':
-                        print(f"[Image] Converting AVIF to WebP: {url}")
+                        _log(f"[Image] Converting AVIF to WebP: {url}")
                         converted_bytes = _convert_to_webp(image_bytes)
 
                         # Verify conversion succeeded by checking magic bytes
                         if len(converted_bytes) >= 12 and converted_bytes[0:4] == b'RIFF' and converted_bytes[8:12] == b'WEBP':
-                            print(f"[Image] Successfully converted AVIF to WebP")
+                            _log(f"[Image] Successfully converted AVIF to WebP")
                             image_bytes = converted_bytes
                             mime_type = 'image/webp'
                         else:
                             # Conversion failed, skip this image
-                            print(f"[Image] WARNING: AVIF conversion failed, skipping image: {url}")
+                            _log(f"[Image] WARNING: AVIF conversion failed, skipping image: {url}")
                             return None
 
                     base64_data = base64.b64encode(image_bytes).decode('utf-8')
                     return (base64_data, mime_type)
                 else:
-                    print(f"Failed to fetch image {url}: HTTP {response.status}")
+                    _log(f"Failed to fetch image {url}: HTTP {response.status}")
                     return None
 
     except asyncio.TimeoutError:
-        print(f"Timeout fetching image: {url}")
+        _log(f"Timeout fetching image: {url}")
         return None
     except Exception as e:
-        print(f"Error fetching image {url}: {e}")
+        _log(f"Error fetching image {url}: {e}")
         return None
 
 
@@ -259,14 +265,14 @@ def _convert_to_webp(image_bytes: bytes) -> bytes:
 
         # Verify the output is valid WebP
         if len(converted_bytes) >= 12 and converted_bytes[0:4] == b'RIFF' and converted_bytes[8:12] == b'WEBP':
-            print(f"[Image] WebP conversion successful, size: {len(converted_bytes)} bytes")
+            _log(f"[Image] WebP conversion successful, size: {len(converted_bytes)} bytes")
             return converted_bytes
         else:
-            print(f"[Image] ERROR: WebP conversion produced invalid output")
+            _log(f"[Image] ERROR: WebP conversion produced invalid output")
             return b''  # Return empty bytes to signal failure
 
     except Exception as e:
-        print(f"[Image] ERROR converting image to WebP: {e}")
+        _log(f"[Image] ERROR converting image to WebP: {e}")
         import traceback
         traceback.print_exc()
         # Return empty bytes to signal failure
