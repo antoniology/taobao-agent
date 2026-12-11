@@ -1,7 +1,8 @@
 /**
  * Taobao Agent for pi
  *
- * Exposes the local Taobao CLI (`/Users/hacker/taobao_mcp`) as native pi tools.
+ * Exposes the local Taobao CLI as native pi tools. The repo is auto-detected
+ * from $TAOBAO_AGENT_DIR, ~/.taobao-agent, or ~/taobao_mcp.
  * The CLI is headless by default; only `taobao_login` / `taobao_verify` open a
  * visible browser. Every action is rate-gated to avoid Taobao risk control.
  *
@@ -13,12 +14,26 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { Type } from "typebox";
 
 const execFileAsync = promisify(execFile);
-const CWD = process.env.TAOBAO_AGENT_DIR || "/Users/hacker/taobao_mcp";
-const PY = process.env.TAOBAO_AGENT_PY || `${CWD}/.venv/bin/python`;
+const candidates = [
+	process.env.TAOBAO_AGENT_DIR,
+	join(homedir(), ".taobao-agent"),
+	join(homedir(), "taobao_mcp"),
+].filter((value): value is string => Boolean(value));
+const CWD =
+	candidates.find((dir) => existsSync(join(dir, "server.py"))) ||
+	join(homedir(), ".taobao-agent");
+const PY =
+	process.env.TAOBAO_AGENT_PY ||
+	(process.platform === "win32"
+		? join(CWD, ".venv", "Scripts", "python.exe")
+		: join(CWD, ".venv", "bin", "python"));
 
 function parseOutput(stdout: unknown, stderr: unknown): any {
 	const text = String(stdout ?? "").trim();
