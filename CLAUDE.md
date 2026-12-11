@@ -12,10 +12,12 @@ real-Chrome profile and uses signed in-page MTOP calls.
 ## Layout
 
 ```
-server.py                     MCP server (7 tools + 2 aliases), JSON envelopes
+server.py                     MCP server (26 tools + 2 aliases), JSON envelopes
 taobao_agent/
   agent.py                    TaobaoAgent: session, login, search, shop, product
   mtop.py                     sign + in-page fetch/JSONP transport, retry classes
+  cart.py                     cart parsing, local groups, action log/undo
+  orders.py                   bought-order parsing, refund/return prep log
   chat.py                     desktop MCP bridge + background ChatMonitor
   parsers.py                  MTOP/DOM normalisers, browser-side extractors
   browser_compat.py           init-script browser environment shims
@@ -41,6 +43,15 @@ user_data/chrome_profile/     persistent cookies (gitignored)
 .venv/bin/python -m taobao_agent product 881280651752 --image-limit 8 --json
 .venv/bin/python -m taobao_agent send-file 881280651752 /abs/path/part.dxf --json
 .venv/bin/python -m taobao_agent cart-add 881280651752 --sku "白色无光" --verify --json
+.venv/bin/python -m taobao_agent cart-list --group-by shop --no-items --json
+.venv/bin/python -m taobao_agent cart-group-create "Conrad 2027" --json
+.venv/bin/python -m taobao_agent cart-group-assign "Conrad 2027" "佰瑞特" --json
+.venv/bin/python -m taobao_agent cart-remove "欧姆龙" --dry-run --json
+.venv/bin/python -m taobao_agent cart-history --limit 20 --json
+.venv/bin/python -m taobao_agent cart-undo cart-123 --dry-run --json
+.venv/bin/python -m taobao_agent orders --json
+.venv/bin/python -m taobao_agent refund-apply --order-id 3316601391268008666 --service-type refund --json
+.venv/bin/python -m taobao_agent refund-history --limit 20 --json
 .venv/bin/python -m taobao_agent chat 881280651752 -m "请问有现货吗？" --json
 .venv/bin/python -m taobao_agent monitor 881280651752 --interval 8 --wait 30 --json
 
@@ -94,6 +105,18 @@ user_data/chrome_profile/     persistent cookies (gitignored)
 - **Cart is a write action, never a purchase.** `add_to_cart` selects a SKU and
   clicks 加入购物车; it must never click checkout/pay. Default to `dry_run` when
   the caller is unsure, and verify `ret`/`added` before reporting success.
+- **Cart removal moves items to 收藏.** `cart_remove` selects only the requested
+  rows, clicks the batch 删除, confirms the dialog, and re-reads the cart to
+  verify. Log the item snapshot *before* deleting; `cart_undo` re-adds by exact
+  `skuId` through `mtop.trade.addbag`. Never remove by position alone.
+- **Cart groups are agent-side on PC.** The PC cart displays native groups but
+  cannot create them; `cart_group_*` writes `user_data/cart_groups.json`.
+  `group_by="native_group"` surfaces app-created groups when the API returns
+  `isCustomBundle`.
+- **Refund/return is prepare-only.** Taobao’s PC and mobile-web applyRouter both
+  return “只能在手机端申请” and a QR. `refund_apply` resolves the order, opens the
+  official URL, saves the QR, and returns `NEEDS_MOBILE_APP`; it must never click
+  submit or claim success. Only the Taobao mobile app can submit.
 
 ## Adding a tool
 

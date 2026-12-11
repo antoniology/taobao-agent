@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Taobao MCP server.
 
-A calling agent gets fifteen composable tools (plus two compatibility aliases):
+A calling agent gets twenty-six composable tools (plus two compatibility aliases):
 
   taobao_login        open the real-Chrome persistent profile and scan a QR
   taobao_status       diagnose browser/login/rate-limit state
@@ -12,6 +12,10 @@ A calling agent gets fifteen composable tools (plus two compatibility aliases):
   taobao_search_shop  search inside one shop (shop URL / id / nick / name)
   taobao_get_product  full description: params, specs, reviews, detail images
   taobao_add_to_cart  add one product/SKU to the cart (no checkout)
+  taobao_cart_list / taobao_cart_group_* / taobao_cart_remove / _history / _undo
+  taobao_orders       list bought orders + refund/return entry URLs
+  taobao_refund_apply prepare 退款/退货; returns app QR, never submits
+  taobao_refund_history
   taobao_contact_service       open a shop's 客服 chat, send one message
   taobao_chat_send_file        upload local files (DXF/PDF/ZIP/images) in chat
   taobao_chat_monitor_start    start a background chat monitor
@@ -32,6 +36,7 @@ DOM fallbacks, and explicit human-in-the-loop errors for slider challenges.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 from pathlib import Path
@@ -320,6 +325,190 @@ async def list_tools() -> list[Tool]:
                     },
                 },
                 "required": ["product"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_list",
+            description=(
+                "List the Taobao cart from structured page data. group_by='shop' "
+                "groups by seller, 'native_group' shows custom groups created in "
+                "the Taobao app, and 'local_group' uses agent-side groups (the PC "
+                "cart can display but not CREATE native groups). Returns items "
+                "with cart_id, item_id, sku_id, title, quantity, price, subtotal, "
+                "shop, and group totals."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["shop", "native_group", "local_group"],
+                        "default": "shop",
+                    },
+                    "include_items": {"type": "boolean", "default": True},
+                },
+                "required": [],
+            },
+        ),
+        Tool(
+            name="taobao_cart_group_create",
+            description=(
+                "Create an agent-side cart group. This is stored locally in "
+                "user_data/cart_groups.json; it does not create a native Taobao "
+                "group (PC cart group creation is app-only)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Group name."}
+                },
+                "required": ["name"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_group_assign",
+            description=(
+                "Put cart items into an agent-side group. 'items' accepts cart "
+                "ids, item ids, SKU ids, or title substrings. Each cart line is "
+                "in one group at a time."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "group": {"type": "string"},
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["group", "items"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_group_remove",
+            description=(
+                "Remove items from an agent-side cart group. Omit 'items' to "
+                "empty the whole group (the group name remains)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "group": {"type": "string"},
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["group"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_group_delete",
+            description="Delete an agent-side cart group.",
+            inputSchema={
+                "type": "object",
+                "properties": {"group": {"type": "string"}},
+                "required": ["group"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_remove",
+            description=(
+                "WRITE ACTION: remove cart items by cart id, item id, SKU id, or "
+                "title substring. Selects the rows and clicks 删除 → confirm. "
+                "Taobao moves deleted items to 收藏, not permanent deletion. The "
+                "item snapshot is written to the cart action log first, so "
+                "taobao_cart_undo can restore it. Use dry_run=true to preview."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "items": {"type": "array", "items": {"type": "string"}},
+                    "dry_run": {"type": "boolean", "default": False},
+                },
+                "required": ["items"],
+            },
+        ),
+        Tool(
+            name="taobao_cart_history",
+            description=(
+                "Return recent cart actions (add/remove/group/undo) from the "
+                "append-only log, including the item snapshots needed for undo."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20}
+                },
+                "required": [],
+            },
+        ),
+        Tool(
+            name="taobao_cart_undo",
+            description=(
+                "Re-add items from a logged removal by action id using their exact "
+                "SKU ids. dry_run=true reports what would be added."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "action_id": {"type": "string"},
+                    "dry_run": {"type": "boolean", "default": False},
+                },
+                "required": ["action_id"],
+            },
+        ),
+        Tool(
+            name="taobao_orders",
+            description=(
+                "List bought orders from structured page data. Returns order_id, "
+                "status, shop, items (item_id/title/SKU/quantity/price), whether "
+                "a refund/return action exists, and the official refund URL. "
+                "Use it to find an order before taobao_refund_apply."
+            ),
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        Tool(
+            name="taobao_refund_apply",
+            description=(
+                "PREPARE a 退款/退货 (refund/return) request. Taobao's PC and "
+                "mobile-web router both refuse buyer submission — only the Taobao "
+                "mobile app can submit. This tool resolves the order, opens the "
+                "official applyRouter URL, and returns NEEDS_MOBILE_APP plus the "
+                "order-specific QR image/path. It NEVER submits or claims a refund. "
+                "service_type: refund (仅退款), return_refund (退货退款), or "
+                "after_sale (售后)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "order_id": {
+                        "type": "string",
+                        "description": "Bought order id (preferred).",
+                    },
+                    "item": {
+                        "type": "string",
+                        "description": "Item id or title substring if order_id is omitted.",
+                    },
+                    "service_type": {
+                        "type": "string",
+                        "enum": ["refund", "return_refund", "after_sale"],
+                        "default": "refund",
+                    },
+                    "reason": {"type": "string"},
+                    "amount": {"type": "number"},
+                    "description": {"type": "string"},
+                    "include_qr": {"type": "boolean", "default": True},
+                },
+                "required": [],
+            },
+        ),
+        Tool(
+            name="taobao_refund_history",
+            description=(
+                "Recent refund/return preparation actions (order, type, status, "
+                "apply URL). Preparation is not a submission."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}
+                },
+                "required": [],
             },
         ),
         Tool(
@@ -800,6 +989,140 @@ async def handle_add_to_cart(tool: str, args: dict) -> list[TextContent]:
     return _ok(tool, result, hint)
 
 
+async def handle_cart_list(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().cart_list(
+        str(args.get("group_by", "shop")),
+        include_items=bool(args.get("include_items", True)),
+    )
+    return _ok(
+        tool,
+        result,
+        "Use taobao_cart_group_assign to put items in a group, or "
+        "taobao_cart_remove to remove them.",
+    )
+
+
+async def handle_cart_group_create(tool: str, args: dict) -> list[TextContent]:
+    name = args.get("name") or args.get("group") or ""
+    result = get_agent().cart_group_create(str(name))
+    return _ok(tool, result, "Assign items with taobao_cart_group_assign.")
+
+
+async def handle_cart_group_assign(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().cart_group_assign(
+        str(args.get("group", "")), args.get("items") or []
+    )
+    return _ok(tool, result)
+
+
+async def handle_cart_group_remove(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().cart_group_remove(
+        str(args.get("group", "")), args.get("items") or None
+    )
+    return _ok(tool, result)
+
+
+async def handle_cart_group_delete(tool: str, args: dict) -> list[TextContent]:
+    result = get_agent().cart_group_delete(str(args.get("group", "")))
+    return _ok(tool, result)
+
+
+async def handle_cart_remove(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().cart_remove(
+        args.get("items") or [], dry_run=bool(args.get("dry_run", False))
+    )
+    if result.get("dry_run"):
+        hint = "Dry run only; nothing was deleted."
+    elif result.get("all_removed"):
+        hint = (
+            f"Removed. Taobao moved the items to 收藏. Use taobao_cart_undo "
+            f"with action_id={result.get('attempt_id')} to restore them."
+        )
+    else:
+        hint = (
+            "Some items remain in the cart; inspect data.still_present. The "
+            "removal was logged for undo."
+        )
+    return _ok(tool, result, hint)
+
+
+async def handle_cart_history(tool: str, args: dict) -> list[TextContent]:
+    result = get_agent().cart_history(int(args.get("limit", 20) or 20))
+    return _ok(tool, {"count": len(result), "actions": result})
+
+
+async def handle_cart_undo(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().cart_undo(
+        str(args.get("action_id", "")),
+        dry_run=bool(args.get("dry_run", False)),
+    )
+    hint = (
+        "Dry run only; nothing was added."
+        if result.get("dry_run")
+        else "Re-added items are logged as an undo action."
+    )
+    return _ok(tool, result, hint)
+
+
+async def handle_orders(tool: str, args: dict) -> list[TextContent]:
+    result = await get_agent().orders()
+    return _ok(
+        tool,
+        result,
+        "Pick an order_id, then call taobao_refund_apply(order_id=..., "
+        "service_type='refund'|'return_refund').",
+    )
+
+
+async def handle_refund_apply(
+    tool: str, args: dict
+) -> list[TextContent | ImageContent]:
+    result = await get_agent().refund_apply(
+        order_id=args.get("order_id"),
+        item=args.get("item"),
+        service_type=str(args.get("service_type", "refund")),
+        reason=args.get("reason"),
+        amount=args.get("amount"),
+        description=args.get("description"),
+        include_qr=bool(args.get("include_qr", True)),
+    )
+    if result.get("status") == "NEEDS_MOBILE_APP":
+        hint = (
+            "Taobao requires the Taobao mobile app. Scan data.qr_image_path or "
+            "open data.apply_url on a phone; nothing was submitted."
+        )
+    elif result.get("status") == "FORM_READY":
+        hint = (
+            "The form is ready, but Taobao still requires the mobile app to "
+            "submit. Nothing was submitted."
+        )
+    else:
+        hint = (
+            "No refund action is available for this order. Check the after-sales "
+            "window / existing refund, or open the order URL."
+        )
+    content: list[TextContent | ImageContent] = _ok(tool, result, hint)
+    qr_path = result.get("qr_image_path")
+    if qr_path and Path(qr_path).exists():
+        mime = "image/jpeg" if str(qr_path).lower().endswith((".jpg", ".jpeg")) else "image/png"
+        content.append(
+            TextContent(type="text", text=f"Refund QR: {qr_path}")
+        )
+        content.append(
+            ImageContent(
+                type="image",
+                data=base64.b64encode(Path(qr_path).read_bytes()).decode(),
+                mimeType=mime,
+            )
+        )
+    return content
+
+
+async def handle_refund_history(tool: str, args: dict) -> list[TextContent]:
+    result = get_agent().refund_history(int(args.get("limit", 20) or 20))
+    return _ok(tool, {"count": len(result), "actions": result})
+
+
 async def handle_contact_service(
     tool: str, args: dict
 ) -> list[TextContent | ImageContent]:
@@ -956,6 +1279,28 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent | ImageConte
             return await handle_get_product(name, args)
         if name == "taobao_add_to_cart":
             return await handle_add_to_cart(name, args)
+        if name == "taobao_cart_list":
+            return await handle_cart_list(name, args)
+        if name == "taobao_cart_group_create":
+            return await handle_cart_group_create(name, args)
+        if name == "taobao_cart_group_assign":
+            return await handle_cart_group_assign(name, args)
+        if name == "taobao_cart_group_remove":
+            return await handle_cart_group_remove(name, args)
+        if name == "taobao_cart_group_delete":
+            return await handle_cart_group_delete(name, args)
+        if name == "taobao_cart_remove":
+            return await handle_cart_remove(name, args)
+        if name == "taobao_cart_history":
+            return await handle_cart_history(name, args)
+        if name == "taobao_cart_undo":
+            return await handle_cart_undo(name, args)
+        if name == "taobao_orders":
+            return await handle_orders(name, args)
+        if name == "taobao_refund_apply":
+            return await handle_refund_apply(name, args)
+        if name == "taobao_refund_history":
+            return await handle_refund_history(name, args)
         if name == "taobao_contact_service":
             return await handle_contact_service(name, args)
         if name == "taobao_chat_send_file":

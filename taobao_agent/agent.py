@@ -17,6 +17,7 @@ Design constraints that drove this implementation:
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 import math
@@ -32,7 +33,14 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 
 from playwright.async_api import async_playwright
 
+from .cart import CartStore, item_key, parse_cart_payload, resolve_cart_items
 from .chat import ChatMonitor, DesktopChatBridge, validate_callback_url
+from .orders import (
+    RefundStore,
+    choose_refund_action,
+    find_order,
+    parse_orders_payload,
+)
 from .gate import RateGate
 from .errors import (
     BadInput,
@@ -114,6 +122,118 @@ DETAIL_SELECTOR = (
     "[class*='itemDesc'],#J_DivItemDesc"
 )
 PAGE_SIZE = 24
+
+JS_REFUND_PAGE = r"""
+() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const body = document.body ? document.body.innerText : '';
+  const imgs = [...document.querySelectorAll('img')].filter(vis);
+  const scan = imgs.find((img) => (img.alt || '') === 'Scan me!');
+  const dataQr = imgs.find((img) => (img.src || '').startsWith('data:image'));
+  const qr = scan || dataQr || null;
+  const inputs = [...document.querySelectorAll('input,textarea,select')]
+    .filter(vis)
+    .map((e) => ({
+      tag: e.tagName,
+      type: e.type || '',
+      name: e.name || '',
+      placeholder: e.placeholder || '',
+      value: e.value || '',
+    }));
+  return {
+    url: location.href,
+    title: document.title,
+    mobile_only: /只能在手机端|扫描二维码|手机淘宝/.test(body),
+    qr_src: qr ? qr.src : null,
+    qr_alt: qr ? (qr.alt || '') : null,
+    body_head: body.slice(0, 2500),
+    inputs,
+  };
+}
+"""
+
+JS_CART_DESELECT_ALL = r"""
+() => {
+  const boxes = [...document.querySelectorAll('input.ant-checkbox-input')];
+  if (!boxes.length) return {ok: false, reason: 'no checkboxes'};
+  let changed = 0;
+  if (boxes[0].checked) { boxes[0].click(); changed++; }
+  for (const box of boxes) {
+    if (box.checked) { box.click(); changed++; }
+  }
+  return {ok: true, changed};
+}
+"""
+
+JS_CART_SELECT_ITEM = r"""
+({itemId, skuId}) => {
+  const anchors = [...document.querySelectorAll('a[href*="item.htm"]')];
+  const anchor =
+    anchors.find((a) => a.href.includes('id=' + itemId) && (!skuId || a.href.includes('skuId=' + skuId))) ||
+    anchors.find((a) => a.href.includes('id=' + itemId));
+  if (!anchor) return {ok: false, reason: 'item link not found'};
+  let row = anchor;
+  for (let i = 0; i < 12 && row.parentElement; i++) {
+    const box = row.querySelector('input.ant-checkbox-input');
+    if (box) {
+      if (!box.checked) box.click();
+      return {ok: true, checked: box.checked};
+    }
+    row = row.parentElement;
+  }
+  return {ok: false, reason: 'checkbox not found'};
+}
+"""
+
+JS_CART_CHECKED_COUNT = r"""
+() => {
+  const boxes = [...document.querySelectorAll('input.ant-checkbox-input')];
+  // Taobao renders a shop-level checkbox (cartShopInfoCheckbox) plus an item
+  // checkbox (trade-cart-item-status). Count only the item-level boxes.
+  const itemBoxes = boxes.filter((box) => {
+    let node = box;
+    for (let i = 0; i < 6 && node; i++) {
+      const cls = String(node.className || '');
+      if (cls.includes('cartShopInfoCheckbox')) return false;
+      if (cls.includes('trade-cart-item-status') || cls.includes('trade-cart-item-info')) return true;
+      node = node.parentElement;
+    }
+    return false;
+  });
+  return {
+    checked: itemBoxes.filter((box) => box.checked).length,
+    total: itemBoxes.length,
+  };
+}
+"""
+
+JS_CART_CLICK_DELETE = r"""
+() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const buttons = [...document.querySelectorAll('button,a,div,span')]
+    .filter((e) => vis(e) && (e.innerText || '').trim() === '删除');
+  if (!buttons.length) return {ok: false, reason: 'delete button not found'};
+  buttons.sort((a, b) => a.getBoundingClientRect().y - b.getBoundingClientRect().y);
+  buttons[0].click();
+  return {ok: true, y: Math.round(buttons[0].getBoundingClientRect().y)};
+}
+"""
+
+JS_CART_CONFIRM_DELETE = r"""
+() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const dialogs = [...document.querySelectorAll(
+    '[role="dialog"],[class*="dialog"],[class*="Dialog"],[class*="modal"],[class*="Modal"]'
+  )].filter(vis);
+  const roots = dialogs.length ? dialogs : [document];
+  for (const root of roots) {
+    const button = [...root.querySelectorAll('button')]
+      .find((b) => /^(删除|确定|确认)$/.test((b.innerText || '').trim()));
+    if (button) { button.click(); return {ok: true, label: (button.innerText || '').trim()}; }
+  }
+  return {ok: false, reason: 'confirm button not found'};
+}
+"""
 
 CHAT_ENTRY_TEXTS = (
     "联系卖家",
@@ -222,6 +342,21 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _order_summary(order: dict, selected_item: dict | None = None) -> dict:
+    items = order.get("items") or []
+    return {
+        "order_id": order.get("order_id"),
+        "status": order.get("status"),
+        "shop": order.get("shop"),
+        "create_time": order.get("create_time"),
+        "order_url": order.get("order_url"),
+        "refundable": order.get("refundable"),
+        "refund_url": order.get("refund_url"),
+        "items": items,
+        "selected_item": selected_item or (items[0] if items else None),
+    }
+
+
 def _env_bool(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
@@ -293,6 +428,8 @@ class TaobaoAgent:
         self._mtop: MtopClient | None = None
         self._lock = asyncio.Lock()
         self.gate = RateGate(self.profile_dir.parent / "rate_gate.json")
+        self.cart_store = CartStore(self.profile_dir.parent)
+        self.refund_store = RefundStore(self.profile_dir.parent)
         self._last_call = 0.0
         self._cache: dict[str, tuple[float, Any]] = {}
         self._shop_cache: dict[str, tuple[float, dict]] = {}
@@ -2887,7 +3024,601 @@ class TaobaoAgent:
         self._chat_monitor = None
         return {"monitor": status, "messages": messages}
 
+    # ----------------------------------------------------------------- orders
+    async def _read_orders(self) -> dict:
+        """Read bought orders and their refund/return entry URLs."""
+        assert self._page is not None
+        captured: list[dict] = []
+
+        async def grab(response):
+            if "queryboughtlistv2" not in response.url:
+                return
+            try:
+                payload = await response.json()
+            except Exception:
+                try:
+                    payload = json.loads(await response.text())
+                except Exception:
+                    return
+            if isinstance(payload, dict) and payload.get("data"):
+                captured.append(payload)
+
+        def on_response(response):
+            asyncio.create_task(grab(response))
+
+        self._page.on("response", on_response)
+        try:
+            await self._goto(
+                "https://buyertrade.taobao.com/trade/itemlist/"
+                "list_bought_items.htm",
+                wait=2.0,
+            )
+            for _ in range(20):
+                if captured:
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.5)
+        finally:
+            try:
+                self._page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        if not captured:
+            raise TaobaoError(
+                "Could not read bought orders (no queryboughtlistv2 response)."
+            )
+        parsed = parse_orders_payload(captured[-1])
+        parsed["url"] = self._page.url
+        parsed["scraped_at"] = _now()
+        return parsed
+
+    async def orders(self) -> dict:
+        async with self._lock:
+            await self._ensure_session()
+            return await self._read_orders()
+
+    def refund_history(self, limit: int = 20) -> list[dict]:
+        return self.refund_store.history(limit)
+
+    async def refund_apply(
+        self,
+        order_id: str | None = None,
+        item: str | None = None,
+        service_type: str = "refund",
+        reason: str | None = None,
+        amount: float | None = None,
+        description: str | None = None,
+        *,
+        include_qr: bool = True,
+    ) -> dict:
+        """Prepare a refund/return; never submit it.
+
+        Taobao's PC and mobile-web router both require the Taobao mobile app.
+        The tool resolves the order, opens the official refund URL, and returns
+        the app QR code (plus its local path) for a human to scan.
+        """
+        service_type = (service_type or "refund").strip().lower()
+        if service_type not in ("refund", "return_refund", "after_sale"):
+            raise BadInput(
+                "service_type must be refund, return_refund, or after_sale."
+            )
+
+        async with self._lock:
+            await self._ensure_session()
+            order_data = await self._read_orders()
+            order, item_hit = find_order(
+                order_data["orders"], order_id=order_id, item=item
+            )
+            if order is None:
+                target = order_id or item or "most recent order"
+                raise NotFound(f"No bought order found for {target}.")
+
+            action = choose_refund_action(order, service_type)
+            if action is None:
+                result = {
+                    "status": "NOT_REFUNDABLE",
+                    "submitted": False,
+                    "order": _order_summary(order, item_hit),
+                    "service_type": service_type,
+                    "message": (
+                        "Taobao did not expose a 退款/退货/售后 action for this "
+                        "order. It may be outside the after-sales window or "
+                        "already have an active refund."
+                    ),
+                }
+                entry = self.refund_store.log(
+                    "refund_prepare",
+                    order_id=order["order_id"],
+                    item_id=(item_hit or {}).get("item_id"),
+                    service_type=service_type,
+                    status=result["status"],
+                    submitted=False,
+                )
+                result["action_id"] = entry["id"]
+                return result
+
+            apply_url = action.get("url") or (
+                "https://refund2.taobao.com/dispute/applyRouter.htm"
+                f"?bizOrderId={order['order_id']}"
+            )
+            await self._goto(apply_url, wait=2.0)
+            await asyncio.sleep(2.0)
+            page = await self._page.evaluate(JS_REFUND_PAGE)
+            mobile_only = bool(page.get("mobile_only") or page.get("qr_src"))
+
+            qr_path = None
+            qr_src = page.get("qr_src") or ""
+            if include_qr and qr_src.startswith("data:image/"):
+                try:
+                    header, encoded = qr_src.split(",", 1)
+                    ext = "jpg" if "jpeg" in header or "jpg" in header else "png"
+                    path = (
+                        self.profile_dir.parent
+                        / f"refund_qr_{order['order_id']}.{ext}"
+                    )
+                    path.write_bytes(base64.b64decode(encoded))
+                    try:
+                        os.chmod(path, 0o600)
+                    except Exception:
+                        pass
+                    qr_path = str(path)
+                except Exception:
+                    qr_path = None
+
+            status = "NEEDS_MOBILE_APP" if mobile_only else "FORM_READY"
+            result = {
+                "status": status,
+                "submitted": False,
+                "order": _order_summary(order, item_hit),
+                "service_type": service_type,
+                "service_action": action,
+                "apply_url": apply_url,
+                "mobile_only": mobile_only,
+                "qr_image_path": qr_path,
+                "qr_alt": page.get("qr_alt"),
+                "form_fields": page.get("inputs") or [],
+                "requested": {
+                    "reason": reason,
+                    "amount": amount,
+                    "description": description,
+                },
+                "message": (
+                    "Taobao requires the Taobao mobile app to submit refund/"
+                    "return requests. Scan the QR (or open apply_url on a phone) "
+                    "to complete it. Nothing was submitted from this tool."
+                    if mobile_only
+                    else "The refund form is ready; Taobao still requires the "
+                    "mobile app to submit it. Nothing was submitted."
+                ),
+                "page_head": (page.get("body_head") or "")[:800],
+            }
+            entry = self.refund_store.log(
+                "refund_prepare",
+                order_id=order["order_id"],
+                item_id=(item_hit or {}).get("item_id"),
+                service_type=service_type,
+                status=status,
+                submitted=False,
+                apply_url=apply_url,
+                qr_image_path=qr_path,
+                reason=reason,
+                amount=amount,
+                description=description,
+            )
+            result["action_id"] = entry["id"]
+            return result
+
     # -------------------------------------------------------------------- cart
+    async def _read_cart(self) -> dict:
+        """Navigate to the cart and parse the page's own query.bag response."""
+        assert self._page is not None
+        captured: list[dict] = []
+
+        async def grab(response):
+            if "mtop.trade.query.bag" not in response.url:
+                return
+            try:
+                payload = await response.json()
+            except Exception:
+                try:
+                    payload = json.loads(await response.text())
+                except Exception:
+                    return
+            if isinstance(payload, dict) and payload.get("data"):
+                captured.append(payload)
+
+        def on_response(response):
+            asyncio.create_task(grab(response))
+
+        self._page.on("response", on_response)
+        try:
+            await self._goto("https://cart.taobao.com/cart.htm", wait=2.0)
+            for _ in range(20):
+                if captured:
+                    break
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.5)
+        finally:
+            try:
+                self._page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        if not captured:
+            raise TaobaoError(
+                "Could not read cart data (no query.bag response)."
+            )
+        parsed = parse_cart_payload(captured[-1])
+        parsed["url"] = self._page.url
+        parsed["scraped_at"] = _now()
+        return parsed
+
+    async def cart_snapshot(self) -> dict:
+        async with self._lock:
+            await self._ensure_session()
+            return await self._read_cart()
+
+    async def cart_list(
+        self, group_by: str = "shop", *, include_items: bool = True
+    ) -> dict:
+        group_by = (group_by or "shop").strip().lower()
+        if group_by not in ("shop", "local_group", "native_group"):
+            raise BadInput(
+                "group_by must be shop, local_group, or native_group."
+            )
+        snapshot = await self.cart_snapshot()
+        items = snapshot["items"]
+        local_map = (
+            self.cart_store.group_for_items(items)
+            if group_by == "local_group"
+            else {}
+        )
+
+        groups: dict[str, dict] = {}
+        for item in items:
+            if group_by == "local_group":
+                name = local_map.get(item_key(item)) or "未分组"
+            elif group_by == "native_group":
+                name = item.get("native_group") or item.get("shop") or "未分组"
+            else:
+                name = item.get("shop") or "未知店铺"
+            group = groups.setdefault(
+                name,
+                {
+                    "name": name,
+                    "item_count": 0,
+                    "quantity": 0,
+                    "subtotal": 0.0,
+                    "items": [],
+                },
+            )
+            group["item_count"] += 1
+            group["quantity"] += int(item.get("quantity") or 1)
+            group["subtotal"] += float(item.get("subtotal") or 0)
+            if include_items:
+                group["items"].append(
+                    {
+                        **item,
+                        "local_group": local_map.get(item_key(item)),
+                    }
+                )
+
+        group_list = sorted(
+            groups.values(), key=lambda g: (-g["subtotal"], g["name"])
+        )
+        for group in group_list:
+            group["subtotal"] = round(group["subtotal"], 2)
+
+        return {
+            "group_by": group_by,
+            "count": snapshot["count"],
+            "total_quantity": snapshot["total_quantity"],
+            "subtotal": snapshot["subtotal"],
+            "groups": group_list,
+            "scraped_at": snapshot["scraped_at"],
+            "url": snapshot["url"],
+        }
+
+    def cart_groups(self) -> list[dict]:
+        return self.cart_store.groups()
+
+    def cart_group_create(self, name: str) -> dict:
+        try:
+            result = self.cart_store.group_create(name)
+        except ValueError as exc:
+            raise BadInput(str(exc)) from exc
+        self.cart_store.log_action(
+            "group_create", [], group=result.get("name"), status="ok"
+        )
+        return result
+
+    async def cart_group_assign(self, name: str, selectors) -> dict:
+        snapshot = await self.cart_snapshot()
+        matched = resolve_cart_items(snapshot["items"], selectors)
+        if not matched:
+            raise NotFound("No cart items matched the given selectors.")
+        try:
+            group = self.cart_store.group_assign(name, matched)
+        except ValueError as exc:
+            raise BadInput(str(exc)) from exc
+        self.cart_store.log_action(
+            "group_assign", matched, group=name, status="ok"
+        )
+        return {"group": group, "matched": matched}
+
+    async def cart_group_remove(self, name: str, selectors=None) -> dict:
+        snapshot = await self.cart_snapshot()
+        matched = resolve_cart_items(snapshot["items"], selectors or [])
+        if selectors and not matched:
+            raise NotFound("No cart items matched the given selectors.")
+        try:
+            group = self.cart_store.group_remove(name, matched or None)
+        except KeyError as exc:
+            raise NotFound(str(exc)) from exc
+        self.cart_store.log_action(
+            "group_remove", matched, group=name, status="ok"
+        )
+        return {"group": group, "matched": matched}
+
+    def cart_group_delete(self, name: str) -> dict:
+        try:
+            result = self.cart_store.group_delete(name)
+        except KeyError as exc:
+            raise NotFound(str(exc)) from exc
+        self.cart_store.log_action("group_delete", [], group=name, status="ok")
+        return result
+
+    def cart_history(self, limit: int = 20) -> list[dict]:
+        return self.cart_store.history(limit)
+
+    def _log_cart_add(self, result: dict, action: str = "add", status=None) -> None:
+        if not isinstance(result, dict):
+            return
+        quantity = result.get("quantity")
+        if isinstance(quantity, dict):
+            quantity = quantity.get("requested") or quantity.get("submitted")
+        cart_id = result.get("cart_id") or result.get("cartId")
+        item = {
+            "cart_id": str(cart_id) if cart_id else None,
+            "item_id": result.get("item_id"),
+            "sku_id": result.get("sku_id"),
+            "title": result.get("title"),
+            "shop": result.get("shop"),
+            "quantity": quantity,
+            "price": result.get("price"),
+            "cart_count": result.get("cart_count"),
+        }
+        self.cart_store.log_action(
+            action,
+            [item],
+            status=status or ("added" if result.get("added") else "failed"),
+            add_method=result.get("add_method"),
+            message=result.get("message"),
+            ret=result.get("ret"),
+        )
+
+    async def _re_add_item(self, item: dict) -> dict:
+        """Re-add a removed cart line by its exact SKU id."""
+        sku_id = item.get("sku_id")
+        if not sku_id:
+            raise BadInput(
+                "The logged item has no sku_id; cannot re-add it reliably."
+            )
+        async with self._lock:
+            await self._ensure_session()
+            await self._ensure_origin()
+            result = await self._direct_addbag(
+                str(item["item_id"]),
+                {"sku_id": str(sku_id)},
+                {"shop": item.get("shop"), "title": item.get("title")},
+                int(item.get("quantity") or 1),
+            )
+            if result is not None:
+                self._log_cart_add(result, action="undo_add")
+            return result or {
+                "added": False,
+                "message": "Direct addbag could not re-add the item.",
+            }
+
+    async def cart_undo(self, action_id: str, *, dry_run: bool = False) -> dict:
+        entry = self.cart_store.get_action(action_id)
+        if entry is None:
+            raise NotFound(f"Cart action '{action_id}' not found.")
+        if entry.get("action") not in ("remove", "remove_result"):
+            raise BadInput("Only removal actions can be undone.")
+        items = entry.get("items") or []
+        if not items:
+            raise NotFound("That removal has no item snapshot to restore.")
+
+        snapshot = await self.cart_snapshot()
+        existing = {
+            (str(i.get("item_id")), i.get("sku_id")) for i in snapshot["items"]
+        }
+        results = []
+        for item in items:
+            key = (str(item.get("item_id")), item.get("sku_id"))
+            if key in existing:
+                results.append(
+                    {
+                        "item_id": item.get("item_id"),
+                        "sku_id": item.get("sku_id"),
+                        "title": item.get("title"),
+                        "status": "already_in_cart",
+                    }
+                )
+                continue
+            if dry_run:
+                results.append(
+                    {
+                        "item_id": item.get("item_id"),
+                        "sku_id": item.get("sku_id"),
+                        "title": item.get("title"),
+                        "status": "would_add",
+                    }
+                )
+                continue
+            try:
+                if item.get("sku_id"):
+                    result = await self._re_add_item(item)
+                    if not result.get("added") and item.get("sku_text"):
+                        result = await self.add_to_cart(
+                            str(item["item_id"]),
+                            sku=item.get("sku_text"),
+                            quantity=int(item.get("quantity") or 1),
+                            verify=False,
+                        )
+                else:
+                    result = await self.add_to_cart(
+                        str(item["item_id"]),
+                        sku=item.get("sku_text"),
+                        quantity=int(item.get("quantity") or 1),
+                        verify=False,
+                    )
+                results.append(
+                    {
+                        "item_id": item.get("item_id"),
+                        "sku_id": item.get("sku_id"),
+                        "title": item.get("title"),
+                        "status": "added" if result.get("added") else "failed",
+                        "message": result.get("message"),
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "item_id": item.get("item_id"),
+                        "sku_id": item.get("sku_id"),
+                        "title": item.get("title"),
+                        "status": "error",
+                        "message": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+
+        if not dry_run:
+            self.cart_store.log_action(
+                "undo", items, parent_id=action_id, results=results
+            )
+        ok_statuses = {"added", "already_in_cart"}
+        if dry_run:
+            ok_statuses.add("would_add")
+        return {
+            "action_id": action_id,
+            "dry_run": dry_run,
+            "results": results,
+            "all_added": all(r["status"] in ok_statuses for r in results),
+        }
+
+    async def cart_remove(self, selectors, *, dry_run: bool = False) -> dict:
+        if isinstance(selectors, (str, dict)):
+            selectors = [selectors]
+        async with self._lock:
+            await self._ensure_session()
+            snapshot = await self._read_cart()
+            targets = resolve_cart_items(snapshot["items"], selectors)
+            if not targets:
+                raise NotFound("No cart items matched the given selectors.")
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "targets": targets,
+                    "count": len(targets),
+                    "note": "Nothing deleted.",
+                }
+
+            attempt = self.cart_store.log_action(
+                "remove",
+                targets,
+                status="attempted",
+                selectors=[str(s) for s in selectors],
+                note="Taobao moves deleted cart items to 收藏.",
+            )
+
+            deselect = await self._page.evaluate(JS_CART_DESELECT_ALL)
+            await asyncio.sleep(0.4)
+
+            selected = []
+            for item in targets:
+                await self._pace("ui")
+                selection = await self._page.evaluate(
+                    JS_CART_SELECT_ITEM,
+                    {
+                        "itemId": item.get("item_id"),
+                        "skuId": item.get("sku_id"),
+                    },
+                )
+                selected.append(
+                    {
+                        "cart_id": item.get("cart_id"),
+                        "item_id": item.get("item_id"),
+                        "result": selection,
+                    }
+                )
+                await asyncio.sleep(0.2)
+
+            failed = [entry for entry in selected if not entry["result"].get("ok")]
+            if failed:
+                self.cart_store.log_action(
+                    "remove_result",
+                    [],
+                    parent_id=attempt["id"],
+                    status="not_deleted",
+                    failed=failed,
+                )
+                raise TaobaoError(
+                    "Could not select all requested cart items; nothing deleted.",
+                    detail=json.dumps(failed, ensure_ascii=False)[:1200],
+                )
+
+            checked = await self._page.evaluate(JS_CART_CHECKED_COUNT)
+            if checked.get("checked") != len(targets):
+                self.cart_store.log_action(
+                    "remove_result",
+                    [],
+                    parent_id=attempt["id"],
+                    status="not_deleted",
+                    selected_count=checked,
+                    expected=len(targets),
+                )
+                raise TaobaoError(
+                    "Selected-row count mismatch; nothing deleted.",
+                    detail=(
+                        f"expected {len(targets)} selected rows, saw "
+                        f"{checked.get('checked')}: {json.dumps(checked)}"
+                    ),
+                )
+
+            await self._pace("cart")
+            clicked = await self._page.evaluate(JS_CART_CLICK_DELETE)
+            await asyncio.sleep(1.0)
+            confirmed = await self._page.evaluate(JS_CART_CONFIRM_DELETE)
+            await asyncio.sleep(2.0)
+
+            after = await self._read_cart()
+            after_keys = {item_key(i) for i in after["items"]}
+            removed = [i for i in targets if item_key(i) not in after_keys]
+            still = [i for i in targets if item_key(i) in after_keys]
+
+            result = {
+                "attempt_id": attempt["id"],
+                "clicked_delete": clicked,
+                "confirmed": confirmed,
+                "deselect": deselect,
+                "removed": removed,
+                "still_present": still,
+                "removed_count": len(removed),
+                "all_removed": not still,
+                "note": "Taobao moves deleted cart items to 收藏.",
+            }
+            self.cart_store.log_action(
+                "remove_result",
+                removed,
+                parent_id=attempt["id"],
+                status="removed" if not still else "partial",
+                still_present=still,
+            )
+            return result
+
     def _url_sku_id(self) -> str | None:
         match = re.search(r"[?&]skuId=(\d+)", self._page.url or "")
         return match.group(1) if match else None
@@ -3200,8 +3931,9 @@ class TaobaoAgent:
                     item_id, sku_info, header, quantity
                 )
                 if fallback is not None:
+                    self._log_cart_add(fallback)
                     return fallback
-                return {
+                failed = {
                     "item_id": item_id,
                     "product_url": self._page.url,
                     "title": header.get("title"),
@@ -3213,6 +3945,8 @@ class TaobaoAgent:
                         "addbag fallback."
                     ),
                 }
+                self._log_cart_add(failed, status="failed")
+                return failed
 
             captured: list[dict] = []
             response_tasks: list[asyncio.Task] = []
@@ -3307,6 +4041,7 @@ class TaobaoAgent:
                 "cart_url": "https://cart.taobao.com/cart.htm",
                 "add_method": "ui_button",
             }
+            self._log_cart_add(result)
             if verify:
                 result["cart_verification"] = await self._verify_cart(
                     header.get("title"), sku_info

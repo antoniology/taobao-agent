@@ -8,6 +8,10 @@
  *
  * Tools:
  *   taobao_search, taobao_get_product, taobao_add_to_cart,
+ *   taobao_cart_list, taobao_cart_group_create, taobao_cart_group_assign,
+ *   taobao_cart_group_remove, taobao_cart_group_delete,
+ *   taobao_cart_remove, taobao_cart_history, taobao_cart_undo,
+ *   taobao_orders, taobao_refund_apply, taobao_refund_history,
  *   taobao_chat, taobao_send_file, taobao_status, taobao_login,
  *   taobao_resume, taobao_verify
  */
@@ -233,6 +237,220 @@ export default function taobaoExtension(pi: ExtensionAPI) {
 			if (params.verify) args.push("--verify");
 			if (params.dry_run) args.push("--dry-run");
 			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_list",
+		label: "Taobao Cart List",
+		description:
+			"List the cart from structured page data. group_by='shop' groups by seller, " +
+			"'native_group' shows custom groups created in the Taobao app, and " +
+			"'local_group' uses agent-side groups (the PC cart can display but not create native groups). " +
+			"Returns cart_id, item_id, sku_id, title, quantity, price, subtotal, and shop.",
+		parameters: Type.Object({
+			group_by: Type.Optional(
+				Type.String({
+					enum: ["shop", "native_group", "local_group"],
+					default: "shop",
+				}),
+			),
+			include_items: Type.Optional(Type.Boolean({ default: true })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-list", "--group-by", params.group_by ?? "shop"];
+			if (params.include_items === false) args.push("--no-items");
+			return resultContent(await runTaobao(args, 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_create",
+		label: "Taobao Cart Group Create",
+		description:
+			"Create an agent-side cart group stored locally. Does not create a native Taobao group " +
+			"(PC group creation is app-only).",
+		parameters: Type.Object({
+			name: Type.String({ minLength: 1, description: "Group name." }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(["cart-group-create", params.name], 60_000, signal),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_assign",
+		label: "Taobao Cart Group Assign",
+		description:
+			"Put cart items into an agent-side group. Items can be cart ids, item ids, SKU ids, " +
+			"or title substrings. Each cart line is in one group at a time.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+			items: Type.Array(Type.String(), { minItems: 1 }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["cart-group-assign", params.group, ...params.items],
+					180_000,
+					signal,
+				),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_remove",
+		label: "Taobao Cart Group Remove",
+		description:
+			"Remove items from an agent-side group. Omit items to empty the whole group.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+			items: Type.Optional(Type.Array(Type.String())),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-group-remove", params.group, ...(params.items ?? [])];
+			return resultContent(await runTaobao(args, 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_delete",
+		label: "Taobao Cart Group Delete",
+		description: "Delete an agent-side cart group.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(["cart-group-delete", params.group], 60_000, signal),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_remove",
+		label: "Taobao Cart Remove",
+		description:
+			"WRITE ACTION: remove cart items by cart id, item id, SKU id, or title substring. " +
+			"Taobao moves deleted items to 收藏, not permanent deletion. The item snapshot is logged " +
+			"first; use taobao_cart_undo with the returned action id to restore. dry_run=true previews.",
+		parameters: Type.Object({
+			items: Type.Array(Type.String(), { minItems: 1 }),
+			dry_run: Type.Optional(Type.Boolean({ default: false })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-remove", ...params.items];
+			if (params.dry_run) args.push("--dry-run");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_history",
+		label: "Taobao Cart History",
+		description:
+			"Show recent cart actions (add/remove/group/undo) with the item snapshots needed for undo.",
+		parameters: Type.Object({
+			limit: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 200, default: 20 }),
+			),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["cart-history", "--limit", String(params.limit ?? 20)],
+					60_000,
+					signal,
+				),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_undo",
+		label: "Taobao Cart Undo",
+		description:
+			"Re-add items from a logged removal by action id using their exact SKU ids. " +
+			"dry_run=true reports what would be added.",
+		parameters: Type.Object({
+			action_id: Type.String({ minLength: 1 }),
+			dry_run: Type.Optional(Type.Boolean({ default: false })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-undo", params.action_id];
+			if (params.dry_run) args.push("--dry-run");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_orders",
+		label: "Taobao Orders",
+		description:
+			"List bought orders with status, shop, items, and refund/return entry URLs. " +
+			"Use it to find an order_id for taobao_refund_apply.",
+		parameters: Type.Object({}),
+		async execute(_id, _params, signal) {
+			return resultContent(await runTaobao(["orders"], 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_refund_apply",
+		label: "Taobao Refund / Return",
+		description:
+			"PREPARE a 退款/退货 request. Taobao PC and mobile web refuse buyer submission; " +
+			"only the Taobao mobile app can submit. Resolves the order, opens the official " +
+			"applyRouter URL, and returns NEEDS_MOBILE_APP plus the order-specific QR path. " +
+			"It NEVER submits or claims a refund. service_type: refund, return_refund, after_sale.",
+		parameters: Type.Object({
+			order_id: Type.Optional(Type.String({ description: "Bought order id (preferred)." })),
+			item: Type.Optional(
+				Type.String({ description: "Item id or title substring if order_id is omitted." }),
+			),
+			service_type: Type.Optional(
+				Type.String({
+					enum: ["refund", "return_refund", "after_sale"],
+					default: "refund",
+				}),
+			),
+			reason: Type.Optional(Type.String()),
+			amount: Type.Optional(Type.Number({ minimum: 0 })),
+			description: Type.Optional(Type.String()),
+			include_qr: Type.Optional(Type.Boolean({ default: true })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["refund-apply"];
+			if (params.order_id) args.push("--order-id", params.order_id);
+			if (params.item) args.push("--item", params.item);
+			if (params.service_type) args.push("--service-type", params.service_type);
+			if (params.reason) args.push("--reason", params.reason);
+			if (params.amount != null) args.push("--amount", String(params.amount));
+			if (params.description) args.push("--description", params.description);
+			if (params.include_qr === false) args.push("--no-qr");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_refund_history",
+		label: "Taobao Refund History",
+		description:
+			"Recent refund/return preparation actions. Preparation is not a submission.",
+		parameters: Type.Object({
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 20 })),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["refund-history", "--limit", String(params.limit ?? 20)],
+					60_000,
+					signal,
+				),
+			);
 		},
 	});
 

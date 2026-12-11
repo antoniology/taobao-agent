@@ -46,6 +46,59 @@ def _emit(value: Any, as_json: bool) -> None:
             print(f"{item.get('position', '-'):>2}. [{price:>8}] {item.get('title')}")
             print(f"    id={item.get('item_id')} {sales} {shop}".rstrip())
         return
+    if isinstance(value, dict) and "orders" in value and "refundable_count" in value:
+        print(
+            f"# Bought orders: {value.get('count')} "
+            f"({value.get('refundable_count')} refundable)"
+        )
+        for order in value.get("orders") or []:
+            print(
+                f"{order.get('order_id')}  {order.get('status') or '?'}  "
+                f"{order.get('shop') or '?'}  refundable={order.get('refundable')}"
+            )
+            for item in order.get("items") or []:
+                print(
+                    f"  {item.get('title')}  x{item.get('quantity')}  "
+                    f"{item.get('sku') or ''}"
+                )
+            if order.get("refund_url"):
+                print(f"  refund: {order['refund_url']}")
+        return
+
+    if (
+        isinstance(value, dict)
+        and "submitted" in value
+        and "service_type" in value
+        and "order" in value
+    ):
+        print(f"status: {value.get('status')}  submitted={value.get('submitted')}")
+        print(f"order: {(value.get('order') or {}).get('order_id')}")
+        print(f"apply: {value.get('apply_url')}")
+        if value.get("qr_image_path"):
+            print(f"QR: {value['qr_image_path']}")
+        if value.get("message"):
+            print(value["message"])
+        return
+
+    if isinstance(value, dict) and "groups" in value and "group_by" in value:
+        print(
+            f"# Cart by {value.get('group_by')}  "
+            f"({value.get('count')} lines, qty {value.get('total_quantity')}, "
+            f"subtotal ¥{value.get('subtotal')})"
+        )
+        for group in value.get("groups") or []:
+            print(
+                f"{group.get('name')}: {group.get('item_count')} lines, "
+                f"qty {group.get('quantity')}, ¥{group.get('subtotal')}"
+            )
+            for item in group.get("items") or []:
+                print(
+                    f"  [{item.get('cart_id')}] ¥{item.get('price')} × "
+                    f"{item.get('quantity')}  {item.get('title')}  "
+                    f"({item.get('sku_text') or ''})"
+                )
+        return
+
     if isinstance(value, dict) and "files_sent" in value:
         print("# Chat files")
         print(f"files_sent={value.get('files_sent')} message_sent={value.get('message_sent')}")
@@ -188,6 +241,80 @@ async def _run(args: argparse.Namespace) -> int:
                 wait_reply_seconds=args.wait_reply,
             )
             _emit(result, args.json)
+            return 0
+
+        if args.command == "cart-list":
+            _emit(
+                await agent.cart_list(
+                    args.group_by, include_items=not args.no_items
+                ),
+                args.json,
+            )
+            return 0
+
+        if args.command == "cart-group-create":
+            _emit(agent.cart_group_create(args.name), args.json)
+            return 0
+
+        if args.command == "cart-group-assign":
+            _emit(
+                await agent.cart_group_assign(args.group, args.items),
+                args.json,
+            )
+            return 0
+
+        if args.command == "cart-group-remove":
+            _emit(
+                await agent.cart_group_remove(args.group, args.items or None),
+                args.json,
+            )
+            return 0
+
+        if args.command == "cart-group-delete":
+            _emit(agent.cart_group_delete(args.group), args.json)
+            return 0
+
+        if args.command == "cart-remove":
+            _emit(
+                await agent.cart_remove(args.items, dry_run=args.dry_run),
+                args.json,
+            )
+            return 0
+
+        if args.command == "cart-history":
+            actions = agent.cart_history(args.limit)
+            _emit({"count": len(actions), "actions": actions}, args.json)
+            return 0
+
+        if args.command == "cart-undo":
+            _emit(
+                await agent.cart_undo(args.action_id, dry_run=args.dry_run),
+                args.json,
+            )
+            return 0
+
+        if args.command == "orders":
+            _emit(await agent.orders(), args.json)
+            return 0
+
+        if args.command == "refund-apply":
+            _emit(
+                await agent.refund_apply(
+                    order_id=args.order_id,
+                    item=args.item,
+                    service_type=args.service_type,
+                    reason=args.reason,
+                    amount=args.amount,
+                    description=args.description,
+                    include_qr=not args.no_qr,
+                ),
+                args.json,
+            )
+            return 0
+
+        if args.command == "refund-history":
+            actions = agent.refund_history(args.limit)
+            _emit({"count": len(actions), "actions": actions}, args.json)
             return 0
 
         if args.command == "cart-add":
@@ -344,6 +471,83 @@ def build_parser() -> argparse.ArgumentParser:
                            help="legacy: start a background monitor")
     send_file.add_argument("--interval", type=int, default=8)
     send_file.add_argument("--callback-url", help="optional localhost callback")
+
+    cart_list = sub.add_parser(
+        "cart-list", parents=[common],
+        help="list cart items grouped by shop, native group, or local group",
+    )
+    cart_list.add_argument(
+        "--group-by", choices=["shop", "native_group", "local_group"],
+        default="shop",
+    )
+    cart_list.add_argument("--no-items", action="store_true")
+
+    cart_group_create = sub.add_parser(
+        "cart-group-create", parents=[common], help="create an agent-side cart group"
+    )
+    cart_group_create.add_argument("name")
+
+    cart_group_assign = sub.add_parser(
+        "cart-group-assign", parents=[common], help="assign cart items to a group"
+    )
+    cart_group_assign.add_argument("group")
+    cart_group_assign.add_argument("items", nargs="+",
+                                   help="cart id, item id, SKU id, or title substring")
+
+    cart_group_remove = sub.add_parser(
+        "cart-group-remove", parents=[common], help="remove items from a group (empty clears)"
+    )
+    cart_group_remove.add_argument("group")
+    cart_group_remove.add_argument("items", nargs="*")
+
+    cart_group_delete = sub.add_parser(
+        "cart-group-delete", parents=[common], help="delete an agent-side group"
+    )
+    cart_group_delete.add_argument("group")
+
+    cart_remove = sub.add_parser(
+        "cart-remove", parents=[common],
+        help="remove cart items (Taobao moves them to 收藏)",
+    )
+    cart_remove.add_argument("items", nargs="+",
+                             help="cart id, item id, SKU id, or title substring")
+    cart_remove.add_argument("--dry-run", action="store_true")
+
+    cart_history = sub.add_parser(
+        "cart-history", parents=[common], help="show recent cart actions"
+    )
+    cart_history.add_argument("--limit", type=int, default=20)
+
+    cart_undo = sub.add_parser(
+        "cart-undo", parents=[common], help="re-add items from a logged removal"
+    )
+    cart_undo.add_argument("action_id")
+    cart_undo.add_argument("--dry-run", action="store_true")
+
+    orders = sub.add_parser(
+        "orders", parents=[common], help="list bought orders and refund/return entry URLs"
+    )
+
+    refund_apply = sub.add_parser(
+        "refund-apply", parents=[common],
+        help="prepare a refund/return; returns the mobile-app QR (never submits)",
+    )
+    refund_apply.add_argument("--order-id", default=None)
+    refund_apply.add_argument("--item", default=None,
+                              help="item id or title substring")
+    refund_apply.add_argument(
+        "--service-type", choices=["refund", "return_refund", "after_sale"],
+        default="refund",
+    )
+    refund_apply.add_argument("--reason", default=None)
+    refund_apply.add_argument("--amount", type=float, default=None)
+    refund_apply.add_argument("--description", default=None)
+    refund_apply.add_argument("--no-qr", action="store_true")
+
+    refund_history = sub.add_parser(
+        "refund-history", parents=[common], help="show recent refund preparations"
+    )
+    refund_history.add_argument("--limit", type=int, default=20)
 
     cart_add = sub.add_parser(
         "cart-add",

@@ -10,7 +10,7 @@ It is exposed two ways:
 
 | Interface | Use it for |
 |-----------|------------|
-| **MCP server** (`server.py`) | Claude Code, Claude Desktop, or any MCP client. Fifteen tools + two aliases, JSON envelopes, images as MCP `ImageContent`. |
+| **MCP server** (`server.py`) | Claude Code, Claude Desktop, or any MCP client. Twenty-six tools + two aliases, JSON envelopes, images as MCP `ImageContent`. |
 | **CLI** (`python -m taobao_agent`) | Shell-callable agents and scripts; `--json` output, optional image download. |
 
 ---
@@ -70,9 +70,9 @@ The current agent is a substantial rewrite and extension added here:
 | Added | Lines | Scope |
 |---|---:|---|
 | `taobao_agent/` | ~6,150 | Signed in-page MTOP client, search/shop/product parsers, agent session, chat monitor, cart, rate gate, CLI |
-| `server.py` | 1,008 | Rewritten 17-tool MCP server |
+| `server.py` | 1,353 | Rewritten MCP server (26 tools + 2 aliases) |
 | `tests/` | 741 | 55 offline tests |
-| `integrations/pi/` | 325 | Native pi extension |
+| `integrations/pi/` | 558 | Native pi extension |
 | `scripts/` | 230 | Chat-driver fixture/smoke test and live calibration probe |
 
 Added capabilities: keyword search with filters, shop-scoped search, product
@@ -118,6 +118,9 @@ server.py ──► taobao_agent.TaobaoAgent (single asyncio lock, paced)
                     │
                     ├─ persistent real Chrome profile  (user_data/chrome_profile)
                     │     compatibility shims, zh-CN, direct route (no proxy)
+                    │
+                    ├─ cart.py: query.bag parsing, local groups, action log/undo
+                    ├─ orders.py: bought-order/refund parsing + QR handoff
                     │
                     ├─ in-page signed MTOP calls  ◄── primary, structured
                     │     mtop.taobao.wsearch.appsearch   (keyword + shop scoped)
@@ -224,8 +227,12 @@ The extension auto-detects the repo from `$TAOBAO_AGENT_DIR`,
 
 It exposes the CLI as native tools: `taobao_search`, `taobao_find_shop`,
 `taobao_search_shop`, `taobao_get_product`, `taobao_add_to_cart`,
-`taobao_chat`, `taobao_send_file`, `taobao_status`, `taobao_login`,
-`taobao_verify`, `taobao_resume`.
+`taobao_cart_list`, `taobao_cart_group_create`, `taobao_cart_group_assign`,
+`taobao_cart_group_remove`, `taobao_cart_group_delete`, `taobao_cart_remove`,
+`taobao_cart_history`, `taobao_cart_undo`, `taobao_orders`,
+`taobao_refund_apply`, `taobao_refund_history`, `taobao_chat`,
+`taobao_send_file`, `taobao_status`, `taobao_login`, `taobao_verify`,
+`taobao_resume`.
 
 Restart pi or run `/reload`; the extension is auto-discovered. Chat monitoring
 is available through the Claude Code MCP server (the CLI is process-local).
@@ -244,6 +251,10 @@ is available through the Claude Code MCP server (the CLI is process-local).
  *
  * Tools:
  *   taobao_search, taobao_get_product, taobao_add_to_cart,
+ *   taobao_cart_list, taobao_cart_group_create, taobao_cart_group_assign,
+ *   taobao_cart_group_remove, taobao_cart_group_delete,
+ *   taobao_cart_remove, taobao_cart_history, taobao_cart_undo,
+ *   taobao_orders, taobao_refund_apply, taobao_refund_history,
  *   taobao_chat, taobao_send_file, taobao_status, taobao_login,
  *   taobao_resume, taobao_verify
  */
@@ -473,6 +484,220 @@ export default function taobaoExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "taobao_cart_list",
+		label: "Taobao Cart List",
+		description:
+			"List the cart from structured page data. group_by='shop' groups by seller, " +
+			"'native_group' shows custom groups created in the Taobao app, and " +
+			"'local_group' uses agent-side groups (the PC cart can display but not create native groups). " +
+			"Returns cart_id, item_id, sku_id, title, quantity, price, subtotal, and shop.",
+		parameters: Type.Object({
+			group_by: Type.Optional(
+				Type.String({
+					enum: ["shop", "native_group", "local_group"],
+					default: "shop",
+				}),
+			),
+			include_items: Type.Optional(Type.Boolean({ default: true })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-list", "--group-by", params.group_by ?? "shop"];
+			if (params.include_items === false) args.push("--no-items");
+			return resultContent(await runTaobao(args, 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_create",
+		label: "Taobao Cart Group Create",
+		description:
+			"Create an agent-side cart group stored locally. Does not create a native Taobao group " +
+			"(PC group creation is app-only).",
+		parameters: Type.Object({
+			name: Type.String({ minLength: 1, description: "Group name." }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(["cart-group-create", params.name], 60_000, signal),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_assign",
+		label: "Taobao Cart Group Assign",
+		description:
+			"Put cart items into an agent-side group. Items can be cart ids, item ids, SKU ids, " +
+			"or title substrings. Each cart line is in one group at a time.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+			items: Type.Array(Type.String(), { minItems: 1 }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["cart-group-assign", params.group, ...params.items],
+					180_000,
+					signal,
+				),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_remove",
+		label: "Taobao Cart Group Remove",
+		description:
+			"Remove items from an agent-side group. Omit items to empty the whole group.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+			items: Type.Optional(Type.Array(Type.String())),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-group-remove", params.group, ...(params.items ?? [])];
+			return resultContent(await runTaobao(args, 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_group_delete",
+		label: "Taobao Cart Group Delete",
+		description: "Delete an agent-side cart group.",
+		parameters: Type.Object({
+			group: Type.String({ minLength: 1 }),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(["cart-group-delete", params.group], 60_000, signal),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_remove",
+		label: "Taobao Cart Remove",
+		description:
+			"WRITE ACTION: remove cart items by cart id, item id, SKU id, or title substring. " +
+			"Taobao moves deleted items to 收藏, not permanent deletion. The item snapshot is logged " +
+			"first; use taobao_cart_undo with the returned action id to restore. dry_run=true previews.",
+		parameters: Type.Object({
+			items: Type.Array(Type.String(), { minItems: 1 }),
+			dry_run: Type.Optional(Type.Boolean({ default: false })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-remove", ...params.items];
+			if (params.dry_run) args.push("--dry-run");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_history",
+		label: "Taobao Cart History",
+		description:
+			"Show recent cart actions (add/remove/group/undo) with the item snapshots needed for undo.",
+		parameters: Type.Object({
+			limit: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 200, default: 20 }),
+			),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["cart-history", "--limit", String(params.limit ?? 20)],
+					60_000,
+					signal,
+				),
+			);
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_cart_undo",
+		label: "Taobao Cart Undo",
+		description:
+			"Re-add items from a logged removal by action id using their exact SKU ids. " +
+			"dry_run=true reports what would be added.",
+		parameters: Type.Object({
+			action_id: Type.String({ minLength: 1 }),
+			dry_run: Type.Optional(Type.Boolean({ default: false })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["cart-undo", params.action_id];
+			if (params.dry_run) args.push("--dry-run");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_orders",
+		label: "Taobao Orders",
+		description:
+			"List bought orders with status, shop, items, and refund/return entry URLs. " +
+			"Use it to find an order_id for taobao_refund_apply.",
+		parameters: Type.Object({}),
+		async execute(_id, _params, signal) {
+			return resultContent(await runTaobao(["orders"], 180_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_refund_apply",
+		label: "Taobao Refund / Return",
+		description:
+			"PREPARE a 退款/退货 request. Taobao PC and mobile web refuse buyer submission; " +
+			"only the Taobao mobile app can submit. Resolves the order, opens the official " +
+			"applyRouter URL, and returns NEEDS_MOBILE_APP plus the order-specific QR path. " +
+			"It NEVER submits or claims a refund. service_type: refund, return_refund, after_sale.",
+		parameters: Type.Object({
+			order_id: Type.Optional(Type.String({ description: "Bought order id (preferred)." })),
+			item: Type.Optional(
+				Type.String({ description: "Item id or title substring if order_id is omitted." }),
+			),
+			service_type: Type.Optional(
+				Type.String({
+					enum: ["refund", "return_refund", "after_sale"],
+					default: "refund",
+				}),
+			),
+			reason: Type.Optional(Type.String()),
+			amount: Type.Optional(Type.Number({ minimum: 0 })),
+			description: Type.Optional(Type.String()),
+			include_qr: Type.Optional(Type.Boolean({ default: true })),
+		}),
+		async execute(_id, params: any, signal) {
+			const args = ["refund-apply"];
+			if (params.order_id) args.push("--order-id", params.order_id);
+			if (params.item) args.push("--item", params.item);
+			if (params.service_type) args.push("--service-type", params.service_type);
+			if (params.reason) args.push("--reason", params.reason);
+			if (params.amount != null) args.push("--amount", String(params.amount));
+			if (params.description) args.push("--description", params.description);
+			if (params.include_qr === false) args.push("--no-qr");
+			return resultContent(await runTaobao(args, 240_000, signal));
+		},
+	});
+
+	pi.registerTool({
+		name: "taobao_refund_history",
+		label: "Taobao Refund History",
+		description:
+			"Recent refund/return preparation actions. Preparation is not a submission.",
+		parameters: Type.Object({
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 20 })),
+		}),
+		async execute(_id, params: any, signal) {
+			return resultContent(
+				await runTaobao(
+					["refund-history", "--limit", String(params.limit ?? 20)],
+					60_000,
+					signal,
+				),
+			);
+		},
+	});
+
+	pi.registerTool({
 		name: "taobao_chat",
 		label: "Taobao Chat",
 		description:
@@ -574,6 +799,7 @@ export default function taobaoExtension(pi: ExtensionAPI) {
 		},
 	});
 }
+
 ```
 
 </details>
@@ -601,6 +827,14 @@ All results are JSON envelopes:
 | `taobao_search_shop` | Search inside one shop: URL, numeric shop id, seller nick, or name. Empty query lists the catalog. |
 | `taobao_get_product` | Title, price, shop, params, SKU specs, reviews, description text, **description images**, optional description screenshot. |
 | `taobao_add_to_cart` | Add one product/SKU to the cart (`mtop.trade.addbag`); never checks out. Supports `dry_run` and cart verification. |
+| `taobao_cart_list` | Structured cart listing; group by shop, native app-created group, or agent-side group. Totals + per-item `cart_id` / `sku_id`. |
+| `taobao_cart_group_create` / `_assign` / `_remove` / `_delete` | Agent-side cart groups (PC group creation is app-only). Assign by cart id, item id, SKU id, or title substring. |
+| `taobao_cart_remove` | Select cart rows → 删除 → confirm. Taobao moves them to 收藏; the snapshot is logged first. `dry_run` previews. |
+| `taobao_cart_history` | Append-only log of add/remove/group/undo actions with item snapshots. |
+| `taobao_cart_undo` | Re-add a logged removal by action id using the exact SKU id. |
+| `taobao_orders` | List bought orders (`queryboughtlistv2`): order id, status, shop, items, refundability, official refund URL. |
+| `taobao_refund_apply` | **Prepare** 仅退款 / 退货退款 / 售后. Taobao PC+mobile web require the app, so it returns `NEEDS_MOBILE_APP` + order QR and `submitted:false`; never submits. |
+| `taobao_refund_history` | Recent refund/return preparations (`user_data/refund_actions.jsonl`). |
 | `taobao_contact_service` | Open a shop's 客服 chat, optionally send **one** message, optionally start a background monitor. |
 | `taobao_chat_send_file` | Upload local files (DXF/DWG/STEP/PDF/ZIP/Gerber/images) into a shop chat; sent immediately. |
 | `taobao_chat_monitor_start` | Open the chat if needed and start background polling; returns immediately. |
@@ -688,8 +922,86 @@ Live result shape:
   group by default, or matches `sku` by value id / text.
 - `dry_run=true` is the safe way to check SKU availability without changing
   the cart.
+
+### Cart groups, removal, and undo
+
+The PC cart’s “分组” tab **displays** groups, but Taobao only lets you **create**
+native custom groups in the mobile app. The agent therefore provides:
+
+- native group visibility via `taobao_cart_list(group_by="native_group")`
+- agent-side groups stored in `user_data/cart_groups.json` via
+  `group_by="local_group"` and `taobao_cart_group_*`
+
+```text
+taobao_cart_list(group_by="local_group")
+taobao_cart_group_create(name="Conrad 2027")
+taobao_cart_group_assign(group="Conrad 2027", items=["佰瑞特", "895..."])
+taobao_cart_group_remove(group="Conrad 2027", items=["895..."])
+taobao_cart_group_delete(group="Conrad 2027")
+```
+
+Removal is a real cart write. Taobao’s 删除 moves the line to **收藏** rather
+than permanently deleting it. The agent prints the dialog, selects only the
+requested rows, confirms 删除, then verifies the cart again.
+
+```text
+taobao_cart_remove(items=["欧姆龙"], dry_run=True)   # preview
+taobao_cart_remove(items=["欧姆龙"])
+taobao_cart_history(limit=20)
+taobao_cart_undo(action_id="cart-...")               # re-add exact SKUs
+```
+
+Every cart action is appended to `user_data/cart_actions.jsonl`:
+
+- `add` — item id, SKU id, title, shop, quantity, method, result
+- `remove` — full item snapshot **before** the click, plus a result row
+- `group_create` / `group_assign` / `group_remove` / `group_delete`
+- `undo` — parent action id and per-item result
+
+`taobao_cart_undo` reads the snapshot and calls `mtop.trade.addbag` with the
+exact `skuId`, so it does not depend on a product page or SKU text matching.
 - The cart line is reversible (remove it in `cart.taobao.com`); this tool never
   touches checkout, addresses, or payment.
+
+### Refunds and returns (退款 / 退货)
+
+`taobao_orders` reads the bought-order list through
+`mtop.taobao.order.queryboughtlistv2` and exposes each order’s refund/return
+entry URL. On a live account: 30 orders, 28 with a refund/return action.
+
+```text
+taobao_orders()
+taobao_refund_apply(
+  order_id="3316601391268008666",
+  service_type="refund",       # refund | return_refund | after_sale
+  reason="与卖家协商一致",
+  amount=2.89,
+  description="..."
+)
+```
+
+**Important:** Taobao’s PC and mobile-web refund router
+(`refund2.taobao.com/dispute/applyRouter.htm`) both return:
+
+> 抱歉，该服务暂时只能在手机端申请！请打开手机淘宝扫描二维码进行服务申请。
+
+Only the Taobao **mobile app** can submit. The agent therefore:
+
+1. resolves the order and the official refund action;
+2. opens that exact `applyRouter.htm?bizOrderId=...` URL;
+3. detects the mobile-only gate;
+4. saves the order-specific app QR to
+   `user_data/refund_qr_<order_id>.png` and returns it as MCP `ImageContent`;
+5. returns `status="NEEDS_MOBILE_APP"`, `submitted=false`, and the apply URL.
+
+It **never clicks submit and never claims a refund was submitted**. `reason`,
+`amount`, and `description` are returned as requested values; the user enters
+them in the app. Preparation attempts are logged to
+`user_data/refund_actions.jsonl` and readable with `taobao_refund_history`.
+
+This is a platform restriction, not an agent choice. Full submission would
+require automating the Taobao mobile app (Android/ADB/Appium) with the user’s
+device.
 
 ### Sending files (DXF, PDF, ZIP, Gerber)
 
